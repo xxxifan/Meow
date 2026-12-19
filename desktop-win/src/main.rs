@@ -84,6 +84,7 @@ fn spawn_backend_engine(
     rt: &tokio::runtime::Runtime,
     shared: SharedState,
     cmd_tx_for_toast: mpsc::UnboundedSender<UiCommand>,
+    egui_ctx_slot: Arc<Mutex<Option<eframe::egui::Context>>>,
     cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) -> (SharedTcpState, Arc<Mutex<Option<BleServer>>>, Arc<Mutex<WifiDirectManager>>) {
     let tcp_state: SharedTcpState = Arc::new(AsyncMutex::new(TcpConnState {
@@ -150,6 +151,7 @@ fn spawn_backend_engine(
     let tcp_in = Arc::clone(&tcp_state);
     let ble_in = Arc::clone(&ble_server);
     let wd_in = Arc::clone(&wifi_direct);
+    let ctx_for_toast = Arc::clone(&egui_ctx_slot);
     rt.spawn(async move {
         while let Some((transport, msg)) = inbound_rx.recv().await {
             match msg {
@@ -205,7 +207,8 @@ fn spawn_backend_engine(
                     };
                     if show_toast {
                         let tx_cb = cmd_tx_for_toast.clone();
-                        let _ = toast::show_phone_notification_toast(
+                        let ctx_cb = Arc::clone(&ctx_for_toast);
+                        match toast::show_phone_notification_toast(
                             notif_key,
                             &app_name,
                             &title,
@@ -213,7 +216,21 @@ fn spawn_backend_engine(
                             can_reply,
                             can_dismiss,
                             tx_cb,
-                        );
+                            ctx_cb,
+                        ) {
+                            Ok(()) => {
+                                shared_in
+                                    .lock()
+                                    .unwrap()
+                                    .push_log(format!("[Toast] 已推送系统通知横幅: [{}] {}", app_name, title));
+                            }
+                            Err(e) => {
+                                shared_in
+                                    .lock()
+                                    .unwrap()
+                                    .push_log(format!("[Toast] 系统弹窗失败: {:#}", e));
+                            }
+                        }
                     }
                 }
                 ControlMessage::NotificationRemove { notif_key } => {
@@ -621,15 +638,34 @@ fn spawn_backend_engine(
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let self_test = args.iter().any(|a| a == "--self-test");
+    let test_toast = args.iter().any(|a| a == "--test-toast");
 
-    // 正式版为纯 GUI 子系统（双击无黑框）；若以命令行 --self-test 启动则自动附加回父终端以便输出自测日志
-    if self_test {
+    // 正式版为纯 GUI 子系统（双击无黑框）；若以命令行 --self-test / --test-toast 启动则自动附加回父终端
+    if self_test || test_toast {
         #[cfg(not(debug_assertions))]
         unsafe {
             let _ = windows::Win32::System::Console::AttachConsole(
                 windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
             );
         }
+    }
+
+    if test_toast {
+        toast::init_toast_aumid();
+        let (tx, _rx) = mpsc::unbounded_channel::<UiCommand>();
+        let ctx_slot = Arc::new(Mutex::new(None));
+        toast::show_phone_notification_toast(
+            "test-toast-key".to_string(),
+            "CrossSync",
+            "桌面通知测试",
+            "如果你在右下角看到这条横幅并在通知中心可见，说明原生 Toast 通道已完全打通！",
+            true,
+            true,
+            tx,
+            ctx_slot,
+        )?;
+        println!("[PASS] Windows 原生 Toast 通知推送成功（开始菜单快捷方式 + AUMID 已就绪）");
+        return Ok(());
     }
 
     // 单实例保护：若已有实例正在运行（含隐藏在托盘），直接唤起原窗口并退出，杜绝重复开窗抢端口
@@ -661,15 +697,20 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    let (tcp_state, ble_server, wifi_direct) =
-        spawn_backend_engine(&rt, Arc::clone(&shared), cmd_tx.clone(), cmd_rx);
+    let egui_ctx_slot: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
+    let (tcp_state, ble_server, wifi_direct) = spawn_backend_engine(
+        &rt,
+        Arc::clone(&shared),
+        cmd_tx.clone(),
+        Arc::clone(&egui_ctx_slot),
+        cmd_rx,
+    );
 
     if self_test {
         rt.block_on(run_v2_self_test(&shared, &tcp_state, &ble_server, &wifi_direct))?;
         return Ok(());
     }
 
-    let egui_ctx_slot: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
     let allow_real_exit = Arc::new(AtomicBool::new(false));
     let _tray = TrayController::start(
         Arc::clone(&egui_ctx_slot),
@@ -678,19 +719,14 @@ fn main() -> Result<()> {
     )
     .ok();
 
-    // 监听第二次双击发来的 SHOW 唤醒指令，把藏在托盘的主窗口拉到前台
+    // 监听第二次双击发来的 SHOW 唤醒指令，用 Win32 原生 ShowWindow 把藏在托盘的主窗口拉到前台
     if let Some(sock) = single_instance_sock {
         let ctx_ref = Arc::clone(&egui_ctx_slot);
         std::thread::spawn(move || {
             let mut buf = [0u8; 32];
             while let Ok((n, _)) = sock.recv_from(&mut buf) {
                 if &buf[..n] == b"SHOW" {
-                    if let Some(ctx) = ctx_ref.lock().unwrap().as_ref() {
-                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-                        ctx.request_repaint();
-                    }
+                    tray::bring_main_window_to_front(&ctx_ref);
                 }
             }
         });

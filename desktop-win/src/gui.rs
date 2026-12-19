@@ -142,6 +142,7 @@ pub struct CrossSyncApp {
     last_manual_pause_at: Option<std::time::Instant>,
     last_applied_scale: Option<f32>,
     last_native_dpi: f32,
+    last_window_title_unread: usize,
 }
 
 impl CrossSyncApp {
@@ -191,6 +192,7 @@ impl CrossSyncApp {
             last_manual_pause_at: None,
             last_applied_scale: manual_scale,
             last_native_dpi: native_dpi,
+            last_window_title_unread: 0,
         }
     }
 
@@ -359,16 +361,17 @@ impl eframe::App for CrossSyncApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::tray::capture_main_window_hwnd();
         ctx.request_repaint_after(std::time::Duration::from_millis(160));
 
-        // 拦截关闭窗口：若开启了最小化到托盘且不是从托盘选“退出”，则隐藏到托盘继续收通知
+        // 拦截关闭窗口：若开启了最小化到托盘且不是从托盘选“退出”，则用 Win32 原生隐藏到托盘（确保点托盘 100% 拉回）
         if ctx.input(|i| i.viewport().close_requested()) {
             let minimize = self.shared.lock().unwrap().config.minimize_to_tray;
             if minimize && !self.allow_real_exit.load(Ordering::SeqCst) {
                 self.was_focused = false;
                 self.auto_wake_at = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                crate::tray::hide_main_window_to_tray(ctx);
                 return;
             }
         }
@@ -422,6 +425,17 @@ impl eframe::App for CrossSyncApp {
         // 实时同步手机端回传的策略状态（例如在 Android 端切换了剪贴板开关）
         self.notif_enabled = synced_notif_on;
         self.clipboard_mode = synced_clip_mode;
+
+        let cur_unread = self.shared.lock().unwrap().unread_notification_count();
+        if cur_unread != self.last_window_title_unread {
+            self.last_window_title_unread = cur_unread;
+            let title = if cur_unread > 0 {
+                format!("CrossSync ({} 条未读通知)", cur_unread)
+            } else {
+                "CrossSync".to_string()
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
         // 监听系统显示倍率变化（如系统修改缩放比例或跨不同 DPI 屏幕拖动）并自动同步窗口大小
         let current_native = ctx
             .native_pixels_per_point()
@@ -566,7 +580,7 @@ impl eframe::App for CrossSyncApp {
                         {
                             self.was_focused = false;
                             self.auto_wake_at = None;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            crate::tray::hide_main_window_to_tray(ctx);
                         }
                         let theme_label = if dark_mode { "浅色" } else { "深色" };
                         if ui.button(theme_label).clicked() {
@@ -2213,6 +2227,24 @@ impl CrossSyncApp {
                     g.config.native_toast_enabled = native_toast;
                     g.config.auto_wifi_direct = auto_wfd;
                     g.config.save();
+                }
+
+                ui.add_space(8.0);
+                if ui.button("发送一条本机测试弹窗（验证通知中心）").clicked() {
+                    let ctx_slot = Arc::new(std::sync::Mutex::new(Some(ctx.clone())));
+                    match crate::toast::show_phone_notification_toast(
+                        "local-test".to_string(),
+                        "CrossSync",
+                        "桌面通知测试",
+                        "如果您在右下角看到横幅并在通知中心可见，说明系统原生提醒已就绪",
+                        true,
+                        true,
+                        self.cmd_tx.clone(),
+                        ctx_slot,
+                    ) {
+                        Ok(()) => self.show_toast("已触发 Windows 原生通知弹窗"),
+                        Err(e) => self.show_toast(format!("弹窗失败: {}", e)),
+                    }
                 }
             });
 
