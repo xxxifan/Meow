@@ -42,14 +42,30 @@ class WakeBroadcastReceiver : BroadcastReceiver() {
             // 息屏唤醒时短暂持有一把 15s 自动超时的 CPU WakeLock（绝不亮屏），防止建连中途 CPU 立刻睡去
             SyncSessionService.acquireShortWakeLock(context, 15_000L)
             PocState.updateState("WAKING", "NONE", false)
-            StandbyManager.disableHardwareStandby(context, markDeepOff = false)
 
             val svcIntent = Intent(context, SyncSessionService::class.java).apply {
                 action = SyncSessionService.ACTION_START_FROM_WAKE
                 putExtra(SyncSessionService.EXTRA_LAN_IP, parsed.lanIp)
                 putExtra(SyncSessionService.EXTRA_LAN_PORT, parsed.lanPort)
             }
-            ContextCompat.startForegroundService(context, svcIntent)
+            val started = try {
+                ContextCompat.startForegroundService(context, svcIntent)
+                true
+            } catch (e: Exception) {
+                PocState.log("[Wake v2] 后台前台服务启动受限 (${e.javaClass.simpleName})，尝试普通服务降级...")
+                try {
+                    context.startService(svcIntent)
+                    true
+                } catch (e2: Exception) {
+                    PocState.log("[Wake v2] 系统禁止后台拉起服务 (${e2.javaClass.simpleName})，保留 L1 待命不崩溃")
+                    SyncSessionService.releaseShortWakeLock()
+                    StandbyManager.enableHardwareStandby(context)
+                    false
+                }
+            }
+            if (started) {
+                StandbyManager.disableHardwareStandby(context, markDeepOff = false)
+            }
             break
         }
     }

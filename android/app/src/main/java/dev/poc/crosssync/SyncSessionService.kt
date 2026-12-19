@@ -133,6 +133,7 @@ class SyncSessionService : Service() {
     @Volatile private var pendingBleKeyPair: KeyPair? = null
     @Volatile private var pendingBleNonce: ByteArray? = null
     @Volatile private var activeGattScanCb: ScanCallback? = null
+    @Volatile private var pendingGattConnectRunnable: Runnable? = null
     @Volatile private var wifiDirectNetworkCb: ConnectivityManager.NetworkCallback? = null
     @Volatile private var lastSyncedClipSha256: String? = null
     @Volatile private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
@@ -181,8 +182,9 @@ class SyncSessionService : Service() {
                 return START_STICKY
             }
             ACTION_CONNECT_LAN_MANUAL -> {
+                stopActiveGattScan()
                 PocState.updateState("WAKING", "NONE", false)
-                startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification("正在建立 E2EE 局域网直连..."))
+                safeStartForeground("正在建立 E2EE 局域网直连...")
                 val ip = intent.getStringExtra(EXTRA_LAN_IP) ?: return START_NOT_STICKY
                 val port = intent.getIntExtra(EXTRA_LAN_PORT, WakeCrypto.DEFAULT_LAN_PORT)
                 connectEncryptedTcp(ip, port, "LAN", null, fallbackToBleOnFail = true)
@@ -190,12 +192,13 @@ class SyncSessionService : Service() {
             }
             ACTION_CONNECT_BLE_WFD -> {
                 PocState.updateState("WAKING", "NONE", false)
-                startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification("正在通过 BLE 协商 Wi-Fi Direct..."))
+                safeStartForeground("正在通过 BLE 协商 Wi-Fi Direct...")
                 discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
                 return START_STICKY
             }
             ACTION_START_FROM_WAKE -> {
-                startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification("BLE 硬件唤醒成功，正在极速建立加密通道..."))
+                stopActiveGattScan()
+                safeStartForeground("BLE 硬件唤醒成功，正在极速建立加密通道...")
                 val lanIp = intent.getStringExtra(EXTRA_LAN_IP)
                 val lanPort = intent.getIntExtra(EXTRA_LAN_PORT, WakeCrypto.DEFAULT_LAN_PORT)
                 if (!lanIp.isNullOrBlank()) {
@@ -227,6 +230,14 @@ class SyncSessionService : Service() {
             .setContentText(text)
             .setOngoing(true)
             .build()
+    }
+
+    private fun safeStartForeground(text: String) {
+        try {
+            startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification(text))
+        } catch (e: Exception) {
+            PocState.log("[系统] 后台提升前台通知受限(${e.javaClass.simpleName})，继续以 WakeLock 保活建连")
+        }
     }
 
     private fun updateForegroundText(text: String) {
@@ -308,6 +319,9 @@ class SyncSessionService : Service() {
                 PocState.updateState(activeState, transportLabel, true)
                 updateForegroundText("🔒 $transportLabel 端到端加密已连接 ($hostIp)")
                 PocState.log("[$transportLabel] 🔒 P-256 ECDH + AES-256-GCM 双向加密建立成功！")
+
+                // 高速加密通道（LAN / Wi-Fi Direct）已就绪：立即停止在途 BLE 扫描并关闭冗余 GATT，杜绝竞态覆盖状态且更省电
+                closeBleGattOnly()
 
                 // 50 秒读超时：PC 每 20 秒主动下发加密 Ping，既维持息屏不断连，又确保 PC 离线时迅速退出僵尸状态重挂 L1
                 sock.soTimeout = 50_000
@@ -454,9 +468,20 @@ class SyncSessionService : Service() {
                     PocState.lastPeerAddress = addr
                     PocState.log("[BLE] 发现可连接 PC GATT ($addr)，200ms 后发起连接...")
                     // Android 蓝牙栈在 stopScan 后需短暂冷却再 connectGatt，显著规避 status=133
-                    mainHandler.postDelayed({
+                    pendingGattConnectRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val r = Runnable {
+                        pendingGattConnectRunnable = null
+                        if (tcpConnected.get() ||
+                            PocState.lifecycleState == "HARDWARE_STANDBY" ||
+                            PocState.lifecycleState == "DEEP_OFF"
+                        ) {
+                            PocState.log("[BLE] 高速通道已就绪或已退回待机，跳过冗余 GATT 连接")
+                            return@Runnable
+                        }
                         connectBleGatt(result.device, autoRequestWifiDirect, retryCount = 0)
-                    }, 200)
+                    }
+                    pendingGattConnectRunnable = r
+                    mainHandler.postDelayed(r, 200)
                 }
             }
         }
@@ -479,6 +504,26 @@ class SyncSessionService : Service() {
         activeGattScanCb = null
         val btMgr = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         runCatching { btMgr?.adapter?.bluetoothLeScanner?.stopScan(cb) }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun closeBleGattOnly() {
+        pendingGattConnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingGattConnectRunnable = null
+        stopActiveGattScan()
+        val gatt = bluetoothGatt
+        bluetoothGatt = null
+        charRx = null
+        bleE2ee = null
+        pendingBleKeyPair = null
+        pendingBleNonce = null
+        bleSarRx.clear()
+        if (gatt != null) {
+            runCatching {
+                gatt.disconnect()
+                gatt.close()
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -633,7 +678,13 @@ class SyncSessionService : Service() {
                 }
                 val kp = pendingBleKeyPair ?: return
                 val cNonce = pendingBleNonce ?: return
+                if (tcpConnected.get()) {
+                    PocState.log("[BLE] 检测到高速链路 ($tcpTransportName) 已连通，忽略晚到的 BLE 状态并释放 BLE")
+                    closeBleGattOnly()
+                    return
+                }
                 bleE2ee = WakeCrypto.deriveClientSession(kp, cNonce, sPub, sNonce)
+                PocState.peerDeviceName = ack.optString("device_name", PocState.peerDeviceName ?: "Windows PC")
                 applyFeatureConfig(ack.optJSONObject("features"))
                 PocState.updateState("ACTIVE_BLE", "BLE", true)
                 updateForegroundText("🔒 BLE 加密控制面已连接")
