@@ -1,5 +1,6 @@
-use crate::app_state::{now_hms, ChatItem, SharedState, UiCommand};
+use crate::app_state::{SharedState, UiCommand};
 use eframe::egui;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -9,6 +10,13 @@ enum NavPage {
     Notifications,
     Messages,
     Settings,
+}
+
+#[derive(PartialEq, Copy, Clone)]
+enum NotifFilter {
+    All,
+    Unread,
+    Dismissed,
 }
 
 struct ThemePalette {
@@ -121,6 +129,10 @@ pub struct CrossSyncApp {
     active_page: NavPage,
     chat_input: String,
     notif_search: String,
+    notif_filter: NotifFilter,
+    show_notifs_in_timeline: bool,
+    expanded_timeline_notifs: HashSet<String>,
+    show_clipboard_history: bool,
     notif_enabled: bool,
     clipboard_mode: String,
     show_advanced_logs: bool,
@@ -163,9 +175,13 @@ impl CrossSyncApp {
             shared,
             cmd_tx,
             allow_real_exit,
-            active_page: NavPage::Notifications,
+            active_page: NavPage::Messages,
             chat_input: String::new(),
             notif_search: String::new(),
+            notif_filter: NotifFilter::All,
+            show_notifs_in_timeline: true,
+            expanded_timeline_notifs: HashSet::new(),
+            show_clipboard_history: false,
             notif_enabled,
             clipboard_mode,
             show_advanced_logs: false,
@@ -394,10 +410,18 @@ impl eframe::App for CrossSyncApp {
             }
         }
 
-        let (dark_mode, manual_scale) = {
+        let (dark_mode, manual_scale, synced_notif_on, synced_clip_mode) = {
             let g = self.shared.lock().unwrap();
-            (g.config.dark_mode, g.config.manual_scale)
+            (
+                g.config.dark_mode,
+                g.config.manual_scale,
+                g.features.notifications_mode != "OFF",
+                g.features.clipboard_mode.clone(),
+            )
         };
+        // 实时同步手机端回传的策略状态（例如在 Android 端切换了剪贴板开关）
+        self.notif_enabled = synced_notif_on;
+        self.clipboard_mode = synced_clip_mode;
         // 监听系统显示倍率变化（如系统修改缩放比例或跨不同 DPI 屏幕拖动）并自动同步窗口大小
         let current_native = ctx
             .native_pixels_per_point()
@@ -618,20 +642,34 @@ impl eframe::App for CrossSyncApp {
                 egui::Color32::WHITE,
             );
         }
+
+        // 剪贴板历史详情浮窗
+        if self.show_clipboard_history {
+            self.render_clipboard_history_modal(ctx, &p);
+        }
     }
 }
 
 impl CrossSyncApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        let (connected, wake_active, peer_name, notif_count, chat_count, last_clip) = {
+        let (
+            connected,
+            wake_active,
+            peer_name,
+            unread_notif_count,
+            chat_count,
+            latest_clip,
+            clip_hist_len,
+        ) = {
             let g = self.shared.lock().unwrap();
             (
                 g.active_transport != "NONE",
                 g.wake_beacon_active,
                 g.peer_name.clone(),
-                g.notifications.len(),
+                g.unread_notification_count(),
                 g.chats.len(),
-                g.last_clipboard_from_phone.clone(),
+                g.clipboard_history.front().cloned(),
+                g.clipboard_history.len(),
             )
         };
 
@@ -704,7 +742,7 @@ impl CrossSyncApp {
 
         ui.add_space(12.0);
 
-        // 2. 主导航菜单
+        // 2. 主导航菜单（手机通知角标仅显示未读数，标为已读即消提醒）
         let nav_item = |ui: &mut egui::Ui, active: bool, title: &str, badge: Option<usize>| {
             let label = match badge {
                 Some(n) if n > 0 => format!("{}  ({})", title, n),
@@ -728,16 +766,6 @@ impl CrossSyncApp {
 
         if nav_item(
             ui,
-            self.active_page == NavPage::Notifications,
-            "手机通知",
-            Some(notif_count),
-        )
-        .clicked()
-        {
-            self.active_page = NavPage::Notifications;
-        }
-        if nav_item(
-            ui,
             self.active_page == NavPage::Messages,
             "消息与文件",
             Some(chat_count),
@@ -746,20 +774,50 @@ impl CrossSyncApp {
         {
             self.active_page = NavPage::Messages;
         }
+        if nav_item(
+            ui,
+            self.active_page == NavPage::Notifications,
+            "手机通知",
+            Some(unread_notif_count),
+        )
+        .clicked()
+        {
+            self.active_page = NavPage::Notifications;
+        }
         if nav_item(ui, self.active_page == NavPage::Settings, "偏好设置", None).clicked() {
             self.active_page = NavPage::Settings;
         }
 
         ui.add_space(14.0);
 
-        // 3. 快捷同步控制卡
+        // 3. 快捷同步与剪贴板卡片
         card_frame(p).show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("快捷同步")
-                    .size(13.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("同步与剪贴板")
+                        .size(13.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if clip_hist_len > 0
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("历史 ({})", clip_hist_len))
+                                        .size(11.0)
+                                        .color(p.accent),
+                                )
+                                .fill(p.accent_soft)
+                                .stroke(egui::Stroke::NONE)
+                                .rounding(egui::Rounding::same(6.0)),
+                            )
+                            .clicked()
+                    {
+                        self.show_clipboard_history = true;
+                    }
+                });
+            });
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
@@ -790,12 +848,27 @@ impl CrossSyncApp {
             ui.separator();
             ui.add_space(6.0);
 
-            ui.label(
-                egui::RichText::new("剪贴板同步")
-                    .size(12.5)
-                    .color(p.text_primary),
-            );
-            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("剪贴板策略")
+                        .size(12.5)
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mode_hint = match self.clipboard_mode.as_str() {
+                        "AUTO_SESSION" => ("自动双向", p.success),
+                        "ON_DEMAND" => ("按需手动", p.info),
+                        _ => ("已关闭", p.text_muted),
+                    };
+                    ui.label(
+                        egui::RichText::new(mode_hint.0)
+                            .size(11.0)
+                            .strong()
+                            .color(mode_hint.1),
+                    );
+                });
+            });
+            ui.add_space(5.0);
             let modes = [("OFF", "关闭"), ("ON_DEMAND", "按需"), ("AUTO_SESSION", "自动")];
             ui.columns(3, |cols| {
                 for (i, (val, label)) in modes.iter().enumerate() {
@@ -822,7 +895,7 @@ impl CrossSyncApp {
                         feat.clipboard_mode = self.clipboard_mode.clone();
                         feat.clipboard_lease_sec = if *val == "AUTO_SESSION" { 1800 } else { 0 };
                         let _ = self.cmd_tx.send(UiCommand::UpdateFeatures(feat));
-                        self.show_toast(format!("剪贴板模式: {}", label));
+                        self.show_toast(format!("剪贴板模式已同步: {}", label));
                     }
                 }
             });
@@ -855,31 +928,202 @@ impl CrossSyncApp {
                 }
             });
 
-            if !last_clip.is_empty() {
-                ui.add_space(6.0);
-                egui::Frame::none()
-                    .fill(p.bg_card_subtle)
-                    .rounding(egui::Rounding::same(6.0))
-                    .inner_margin(egui::Margin::same(8.0))
-                    .show(ui, |ui| {
-                        let preview: String = last_clip.chars().take(42).collect();
-                        let suffix = if last_clip.chars().count() > 42 {
-                            "..."
+            // 优化后的剪贴板预览卡片：显示方向、时间、字符数、多行清晰预览与一键复制
+            ui.add_space(8.0);
+            egui::Frame::none()
+                .fill(p.bg_card_subtle)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .rounding(egui::Rounding::same(8.0))
+                .inner_margin(egui::Margin::same(9.0))
+                .show(ui, |ui| {
+                    if let Some(clip) = latest_clip {
+                        let (dir_label, dir_color) = if clip.from_phone {
+                            ("来自手机", p.success)
+                        } else {
+                            ("发往手机", p.accent)
+                        };
+                        let char_count = clip.text.chars().count();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(dir_label)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(dir_color),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{} · {}字", clip.time, char_count))
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("复制")
+                                                    .size(10.5)
+                                                    .color(p.text_primary),
+                                            )
+                                            .fill(p.bg_card)
+                                            .rounding(egui::Rounding::same(5.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                                            let _ = cb.set_text(clip.text.clone());
+                                            self.show_toast("已重新复制到电脑剪贴板");
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        let normalized = clip.text.replace('\r', "").replace('\n', " ↵ ");
+                        let preview: String = normalized.chars().take(96).collect();
+                        let suffix = if normalized.chars().count() > 96 {
+                            "…"
                         } else {
                             ""
                         };
                         ui.label(
                             egui::RichText::new(format!("{}{}", preview, suffix))
-                                .size(11.0)
-                                .color(p.text_muted),
+                                .size(11.5)
+                                .color(p.text_primary),
                         )
-                        .on_hover_text(&last_clip);
-                    });
-            }
+                        .on_hover_text(&clip.text);
+                    } else {
+                        ui.label(
+                            egui::RichText::new("暂无剪贴板同步记录")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                        ui.label(
+                            egui::RichText::new("点击上方按钮按需同步，或切换“自动”双向实时同步")
+                                .size(10.5)
+                                .color(p.text_muted),
+                        );
+                    }
+                });
         });
     }
 
+    fn render_clipboard_history_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let mut open = self.show_clipboard_history;
+        egui::Window::new("剪贴板同步记录")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([520.0, 440.0])
+            .show(ctx, |ui| {
+                let items = self.shared.lock().unwrap().clipboard_history.clone();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("最近 {} 条加密同步记录", items.len()))
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("清空记录").clicked() {
+                            self.shared.lock().unwrap().clipboard_history.clear();
+                            self.shared.lock().unwrap().last_clipboard_from_phone.clear();
+                            self.show_toast("已清空剪贴板记录");
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if items.is_empty() {
+                        ui.add_space(40.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("暂无剪贴板记录")
+                                    .size(13.0)
+                                    .color(p.text_muted),
+                            );
+                        });
+                        return;
+                    }
+                    for item in items {
+                        card_frame(p)
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (tag, col) = if item.from_phone {
+                                        ("手机 -> 电脑", p.success)
+                                    } else {
+                                        ("电脑 -> 手机", p.accent)
+                                    };
+                                    pill_badge(
+                                        ui,
+                                        None,
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            col.r(),
+                                            col.g(),
+                                            col.b(),
+                                            26,
+                                        ),
+                                        col,
+                                        tag,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} · {} · {} 字符",
+                                            item.origin,
+                                            item.time,
+                                            item.text.chars().count()
+                                        ))
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("推送到手机").clicked() {
+                                                let _ = self
+                                                    .cmd_tx
+                                                    .send(UiCommand::PushClipboard(item.text.clone()));
+                                                self.show_toast("已推送至手机剪贴板");
+                                            }
+                                            if ui.small_button("复制").clicked() {
+                                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                                    let _ = cb.set_text(item.text.clone());
+                                                    self.show_toast("已复制到电脑剪贴板");
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                let preview: String = item.text.chars().take(260).collect();
+                                let suffix = if item.text.chars().count() > 260 {
+                                    "…"
+                                } else {
+                                    ""
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{}{}", preview, suffix))
+                                        .size(12.5)
+                                        .color(p.text_primary),
+                                );
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+        self.show_clipboard_history = open;
+    }
+
     fn render_notifications(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        let (total_cnt, unread_cnt, dismissed_cnt) = {
+            let g = self.shared.lock().unwrap();
+            let total = g.notifications.len();
+            let unread = g.notifications.iter().filter(|n| !n.is_read).count();
+            let dismissed = g.notifications.iter().filter(|n| n.is_dismissed).count();
+            (total, unread, dismissed)
+        };
+
         ui.horizontal(|ui| {
             ui.heading(
                 egui::RichText::new("手机通知")
@@ -887,29 +1131,86 @@ impl CrossSyncApp {
                     .strong()
                     .color(p.text_primary),
             );
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.notif_search)
-                    .hint_text("搜索应用或内容...")
-                    .desired_width(220.0),
+                    .hint_text("搜索应用、标题或正文...")
+                    .desired_width(210.0),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(egui::RichText::new("全部清除").color(p.danger))
+                    .button(egui::RichText::new("清空记录").color(p.danger))
+                    .on_hover_text("仅删除客户端保存的全部通知记录，不影响手机通知栏")
+                    .clicked()
+                {
+                    self.shared.lock().unwrap().delete_notification("*");
+                    self.show_toast("已删除全部本地通知记录");
+                }
+                if ui
+                    .button("全部清除(同步手机)")
+                    .on_hover_text("同步清除手机通知栏上的通知，但保留历史记录")
                     .clicked()
                 {
                     let _ = self
                         .cmd_tx
                         .send(UiCommand::DismissNotification("*".to_string()));
-                    self.shared.lock().unwrap().notifications.clear();
-                    self.show_toast("已清除全部通知");
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .mark_notification_dismissed("*");
+                    self.show_toast("已同步清除手机通知（记录已保留）");
+                }
+                if unread_cnt > 0 && ui.button("全部已读").clicked() {
+                    self.shared.lock().unwrap().mark_notification_read("*");
+                    self.show_toast("已全部标记为已读");
                 }
             });
         });
-        ui.add_space(12.0);
+
+        ui.add_space(8.0);
+
+        // 状态筛选栏
+        ui.horizontal(|ui| {
+            let filters = [
+                (NotifFilter::All, format!("全部 ({})", total_cnt)),
+                (NotifFilter::Unread, format!("未读提醒 ({})", unread_cnt)),
+                (
+                    NotifFilter::Dismissed,
+                    format!("已同步清除 ({})", dismissed_cnt),
+                ),
+            ];
+            for (f, label) in filters {
+                let selected = self.notif_filter == f;
+                let btn = egui::Button::new(
+                    egui::RichText::new(label)
+                        .size(12.0)
+                        .color(if selected {
+                            egui::Color32::WHITE
+                        } else {
+                            p.text_muted
+                        })
+                        .strong(),
+                )
+                .fill(if selected { p.accent } else { p.bg_card })
+                .rounding(egui::Rounding::same(99.0));
+                if ui.add(btn).clicked() {
+                    self.notif_filter = f;
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("提示：已读仅取消客户端提醒 · 清除同步消手机通知并保留记录 · 删除移除本地记录")
+                    .size(11.0)
+                    .color(p.text_muted),
+            );
+        });
+
+        ui.add_space(10.0);
 
         let mut actions: Vec<UiCommand> = Vec::new();
-        let mut remove_keys: Vec<String> = Vec::new();
+        let mut mark_read_keys: Vec<String> = Vec::new();
+        let mut dismiss_keys: Vec<String> = Vec::new();
+        let mut delete_keys: Vec<String> = Vec::new();
         let query = self.notif_search.trim().to_lowercase();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -918,10 +1219,16 @@ impl CrossSyncApp {
                 .notifications
                 .iter()
                 .filter(|n| {
-                    query.is_empty()
+                    let match_filter = match self.notif_filter {
+                        NotifFilter::All => true,
+                        NotifFilter::Unread => !n.is_read,
+                        NotifFilter::Dismissed => n.is_dismissed,
+                    };
+                    let match_q = query.is_empty()
                         || n.app_name.to_lowercase().contains(&query)
                         || n.title.to_lowercase().contains(&query)
-                        || n.text.to_lowercase().contains(&query)
+                        || n.text.to_lowercase().contains(&query);
+                    match_filter && match_q
                 })
                 .count();
 
@@ -929,7 +1236,7 @@ impl CrossSyncApp {
                 ui.add_space(90.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("暂无新通知")
+                        egui::RichText::new("当前筛选下暂无通知记录")
                             .size(16.0)
                             .strong()
                             .color(p.text_muted),
@@ -937,7 +1244,7 @@ impl CrossSyncApp {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "手机收到通知后会实时加密同步至此，最小化到托盘时也会在右下角弹窗提醒",
+                            "手机收到通知后会实时加密同步至此，清除后仍会保留历史记录以便追溯",
                         )
                         .size(12.0)
                         .color(p.text_muted),
@@ -947,6 +1254,14 @@ impl CrossSyncApp {
             }
 
             for item in g.notifications.iter_mut() {
+                let match_filter = match self.notif_filter {
+                    NotifFilter::All => true,
+                    NotifFilter::Unread => !item.is_read,
+                    NotifFilter::Dismissed => item.is_dismissed,
+                };
+                if !match_filter {
+                    continue;
+                }
                 if !query.is_empty()
                     && !item.app_name.to_lowercase().contains(&query)
                     && !item.title.to_lowercase().contains(&query)
@@ -955,118 +1270,214 @@ impl CrossSyncApp {
                     continue;
                 }
 
-                card_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (av_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(av_rect.center(), 17.0, avatar_color(&item.app_name));
-                        let first_ch: String = item.app_name.chars().take(1).collect();
-                        ui.painter().text(
-                            av_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            first_ch,
-                            egui::FontId::proportional(14.0),
-                            egui::Color32::WHITE,
-                        );
+                let border_color = if !item.is_read { p.accent } else { p.border };
+                let card_bg = if item.is_dismissed {
+                    p.bg_card_subtle
+                } else {
+                    p.bg_card
+                };
+                egui::Frame::none()
+                    .fill(card_bg)
+                    .stroke(egui::Stroke::new(if !item.is_read { 1.4_f32 } else { 1.0_f32 }, border_color))
+                    .rounding(egui::Rounding::same(12.0))
+                    .inner_margin(egui::Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (av_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                av_rect.center(),
+                                17.0,
+                                avatar_color(&item.app_name),
+                            );
+                            let first_ch: String = item.app_name.chars().take(1).collect();
+                            ui.painter().text(
+                                av_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                first_ch,
+                                egui::FontId::proportional(14.0),
+                                egui::Color32::WHITE,
+                            );
 
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    if !item.is_read {
+                                        let (dr, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dr.center(), 4.0, p.accent);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(&item.app_name)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.accent),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&item.received_time)
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                    if item.is_dismissed {
+                                        pill_badge(
+                                            ui,
+                                            None,
+                                            p.bg_sidebar,
+                                            p.text_muted,
+                                            "已在手机清除",
+                                        );
+                                    } else if item.is_read {
+                                        pill_badge(
+                                            ui,
+                                            None,
+                                            p.bg_sidebar,
+                                            p.text_muted,
+                                            "已读",
+                                        );
+                                    } else {
+                                        pill_badge(ui, None, p.accent_soft, p.accent, "未读");
+                                    }
+                                });
                                 ui.label(
-                                    egui::RichText::new(&item.app_name)
-                                        .size(12.0)
+                                    egui::RichText::new(&item.title)
+                                        .size(14.0)
                                         .strong()
-                                        .color(p.accent),
-                                );
-                                ui.label(
-                                    egui::RichText::new(&item.received_time)
-                                        .size(11.0)
-                                        .color(p.text_muted),
+                                        .color(if item.is_dismissed {
+                                            p.text_muted
+                                        } else {
+                                            p.text_primary
+                                        }),
                                 );
                             });
-                            ui.label(
-                                egui::RichText::new(&item.title)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-                        });
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            if item.can_dismiss
-                                && ui
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("清除")
+                                            egui::RichText::new("删除")
                                                 .size(11.5)
-                                                .color(p.text_muted),
+                                                .color(p.danger),
                                         )
                                         .fill(p.bg_card_subtle),
                                     )
+                                    .on_hover_text("从客户端记录中彻底删除")
                                     .clicked()
-                            {
-                                actions.push(UiCommand::DismissNotification(
-                                    item.notif_key.clone(),
-                                ));
-                                remove_keys.push(item.notif_key.clone());
-                            }
+                                {
+                                    delete_keys.push(item.notif_key.clone());
+                                }
+
+                                if !item.is_dismissed
+                                    && item.can_dismiss
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("清除")
+                                                    .size(11.5)
+                                                    .color(p.text_primary),
+                                            )
+                                            .fill(p.bg_card_subtle),
+                                        )
+                                        .on_hover_text("同步清除手机通知栏，但保留本条记录")
+                                        .clicked()
+                                {
+                                    actions.push(UiCommand::DismissNotification(
+                                        item.notif_key.clone(),
+                                    ));
+                                    dismiss_keys.push(item.notif_key.clone());
+                                }
+
+                                if !item.is_read
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("已读")
+                                                    .size(11.5)
+                                                    .color(p.accent),
+                                            )
+                                            .fill(p.accent_soft),
+                                        )
+                                        .on_hover_text("仅消去客户端未读提醒，不清除手机通知")
+                                        .clicked()
+                                {
+                                    mark_read_keys.push(item.notif_key.clone());
+                                }
+                            });
                         });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(&item.text)
+                                .size(13.0)
+                                .color(if item.is_dismissed {
+                                    p.text_muted
+                                } else {
+                                    p.text_primary
+                                }),
+                        );
+
+                        if item.can_reply && !item.is_dismissed {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut item.reply_draft)
+                                        .hint_text("输入回复内容，回车直接发送到手机...")
+                                        .desired_width(ui.available_width() - 78.0),
+                                );
+                                let enter = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let reply_btn = egui::Button::new(
+                                    egui::RichText::new("回复").color(egui::Color32::WHITE),
+                                )
+                                .fill(p.accent);
+                                if (ui.add_sized([68.0, 28.0], reply_btn).clicked() || enter)
+                                    && !item.reply_draft.trim().is_empty()
+                                {
+                                    actions.push(UiCommand::ReplyNotification {
+                                        notif_key: item.notif_key.clone(),
+                                        reply_text: item.reply_draft.trim().to_string(),
+                                    });
+                                    item.is_read = true;
+                                    item.reply_draft.clear();
+                                }
+                            });
+                        }
                     });
-
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(&item.text)
-                            .size(13.0)
-                            .color(p.text_primary),
-                    );
-
-                    if item.can_reply {
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut item.reply_draft)
-                                    .hint_text("输入回复内容，回车直接发送到手机...")
-                                    .desired_width(ui.available_width() - 78.0),
-                            );
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let reply_btn = egui::Button::new(
-                                egui::RichText::new("回复").color(egui::Color32::WHITE),
-                            )
-                            .fill(p.accent);
-                            if (ui.add_sized([68.0, 28.0], reply_btn).clicked() || enter)
-                                && !item.reply_draft.trim().is_empty()
-                            {
-                                actions.push(UiCommand::ReplyNotification {
-                                    notif_key: item.notif_key.clone(),
-                                    reply_text: item.reply_draft.trim().to_string(),
-                                });
-                                item.reply_draft.clear();
-                            }
-                        });
-                    }
-                });
                 ui.add_space(8.0);
             }
 
-            if !remove_keys.is_empty() {
-                g.notifications
-                    .retain(|n| !remove_keys.contains(&n.notif_key));
+            for k in &mark_read_keys {
+                g.mark_notification_read(k);
+            }
+            for k in &dismiss_keys {
+                g.mark_notification_dismissed(k);
+            }
+            for k in &delete_keys {
+                g.delete_notification(k);
             }
         });
 
         for act in actions {
             if matches!(act, UiCommand::ReplyNotification { .. }) {
                 self.show_toast("回复已加密发送");
+            } else if matches!(act, UiCommand::DismissNotification(_)) {
+                self.show_toast("已同步清除手机通知（记录已保留）");
             }
             let _ = self.cmd_tx.send(act);
+        }
+        if !mark_read_keys.is_empty() {
+            self.show_toast("已标为已读");
+        }
+        if !delete_keys.is_empty() {
+            self.show_toast("已删除通知记录");
         }
     }
 
     fn render_messages(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let download_dir = self.shared.lock().unwrap().download_dir.clone();
 
+        // 顶部简洁头栏
         ui.horizontal(|ui| {
             ui.heading(
                 egui::RichText::new("消息与文件")
@@ -1074,54 +1485,105 @@ impl CrossSyncApp {
                     .strong()
                     .color(p.text_primary),
             );
+            ui.add_space(10.0);
+
+            let filter_label = if self.show_notifs_in_timeline {
+                "✓ 时间线含通知概览"
+            } else {
+                "仅显示消息与文件"
+            };
+            let filter_btn = egui::Button::new(
+                egui::RichText::new(filter_label)
+                    .size(11.5)
+                    .color(if self.show_notifs_in_timeline {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    })
+                    .strong(),
+            )
+            .fill(if self.show_notifs_in_timeline {
+                p.accent_soft
+            } else {
+                p.bg_card
+            })
+            .rounding(egui::Rounding::same(99.0));
+            if ui.add(filter_btn).clicked() {
+                self.show_notifs_in_timeline = !self.show_notifs_in_timeline;
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("打开接收文件夹").clicked() {
                     let _ = std::process::Command::new("explorer")
                         .arg(&download_dir)
                         .spawn();
                 }
-                if ui.button("发送图片 / 文件").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_file() {
-                        let fname = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("文件")
-                            .to_string();
-                        let _ = self.cmd_tx.send(UiCommand::SendFile(path));
-                        self.show_toast(format!("正在加密发送: {}", fname));
-                    }
-                }
             });
         });
 
         ui.add_space(10.0);
 
-        let avail_h = (ui.available_height() - 62.0).max(160.0);
+        // 统一时间线：合并聊天消息、文件记录与通知概览卡片（按 seq_id 升序）
+        #[derive(Clone)]
+        enum TimelineEntry {
+            Chat(crate::app_state::ChatItem),
+            Notif(crate::app_state::NotificationItem),
+        }
+        impl TimelineEntry {
+            fn seq(&self) -> u64 {
+                match self {
+                    Self::Chat(c) => c.seq_id,
+                    Self::Notif(n) => n.seq_id,
+                }
+            }
+        }
+
+        let timeline: Vec<TimelineEntry> = {
+            let g = self.shared.lock().unwrap();
+            let mut items: Vec<TimelineEntry> =
+                g.chats.iter().cloned().map(TimelineEntry::Chat).collect();
+            if self.show_notifs_in_timeline {
+                items.extend(g.notifications.iter().cloned().map(TimelineEntry::Notif));
+            }
+            items.sort_by_key(|e| e.seq());
+            items
+        };
+
+        let mut actions: Vec<UiCommand> = Vec::new();
+        let mut mark_read_keys: Vec<String> = Vec::new();
+        let mut dismiss_keys: Vec<String> = Vec::new();
+        let mut delete_keys: Vec<String> = Vec::new();
+        let mut draft_updates: Vec<(String, String)> = Vec::new();
+
+        // 底部现代 Composer 预留高度（约 126px），上方全部给消息流
+        let composer_reserve = 128.0;
+        let avail_h = (ui.available_height() - composer_reserve).max(160.0);
+
         egui::Frame::none()
             .fill(p.bg_card_subtle)
             .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .rounding(egui::Rounding::same(12.0))
+            .rounding(egui::Rounding::same(14.0))
             .inner_margin(egui::Margin::same(14.0))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt("unified_timeline_scroll")
                     .max_height(avail_h)
                     .min_scrolled_height(avail_h)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        let g = self.shared.lock().unwrap();
-                        if g.chats.is_empty() {
-                            ui.add_space(70.0);
+                        if timeline.is_empty() {
+                            ui.add_space(80.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    egui::RichText::new("开始跨端互传")
-                                        .size(15.5)
+                                    egui::RichText::new("开始跨端对话与文件互传")
+                                        .size(16.0)
                                         .strong()
                                         .color(p.text_muted),
                                 );
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "在下方输入文本消息，或直接把图片、文档拖入窗口即可加密发给手机",
+                                        "在下方输入消息、点击「+ 文件」或直接拖入文件；手机通知也会以可展开概览形式出现在这里",
                                     )
                                     .size(12.0)
                                     .color(p.text_muted),
@@ -1130,93 +1592,482 @@ impl CrossSyncApp {
                             return;
                         }
 
-                        for c in &g.chats {
-                            let align = if c.from_pc {
-                                egui::Layout::right_to_left(egui::Align::TOP)
-                            } else {
-                                egui::Layout::left_to_right(egui::Align::TOP)
-                            };
-                            ui.with_layout(align, |ui| {
-                                let bubble_bg = if c.from_pc { p.bubble_pc } else { p.bubble_phone };
-                                let txt_color = if c.from_pc {
-                                    egui::Color32::WHITE
-                                } else {
-                                    p.text_primary
-                                };
-                                let meta_color = if c.from_pc {
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 185)
-                                } else {
-                                    p.text_muted
-                                };
+                        for entry in timeline {
+                            match entry {
+                                TimelineEntry::Chat(c) => {
+                                    let align = if c.from_pc {
+                                        egui::Layout::right_to_left(egui::Align::TOP)
+                                    } else {
+                                        egui::Layout::left_to_right(egui::Align::TOP)
+                                    };
+                                    ui.with_layout(align, |ui| {
+                                        let bubble_bg = if c.from_pc {
+                                            p.bubble_pc
+                                        } else {
+                                            p.bubble_phone
+                                        };
+                                        let txt_color = if c.from_pc {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            p.text_primary
+                                        };
+                                        let meta_color = if c.from_pc {
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 190,
+                                            )
+                                        } else {
+                                            p.text_muted
+                                        };
 
-                                egui::Frame::none()
-                                    .fill(bubble_bg)
-                                    .rounding(egui::Rounding::same(12.0))
-                                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(430.0);
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 3.0;
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{} · {}",
-                                                    c.sender, c.time
-                                                ))
-                                                .size(10.5)
-                                                .color(meta_color),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(&c.text)
-                                                    .size(13.5)
-                                                    .color(txt_color),
-                                            );
-                                        });
+                                        egui::Frame::none()
+                                            .fill(bubble_bg)
+                                            .rounding(egui::Rounding::same(14.0))
+                                            .inner_margin(egui::Margin::symmetric(13.0, 9.0))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(480.0);
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                                    ui.horizontal(|ui| {
+                                                        if c.is_file {
+                                                            ui.label(
+                                                                egui::RichText::new("[文件]")
+                                                                    .size(10.5)
+                                                                    .strong()
+                                                                    .color(meta_color),
+                                                            );
+                                                        }
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} · {}",
+                                                                c.sender, c.time
+                                                            ))
+                                                            .size(10.5)
+                                                            .color(meta_color),
+                                                        );
+                                                    });
+                                                    ui.label(
+                                                        egui::RichText::new(&c.text)
+                                                            .size(13.5)
+                                                            .color(txt_color),
+                                                    );
+                                                });
+                                            });
                                     });
-                            });
-                            ui.add_space(6.0);
+                                    ui.add_space(7.0);
+                                }
+                                TimelineEntry::Notif(mut n) => {
+                                    let expanded =
+                                        self.expanded_timeline_notifs.contains(&n.notif_key);
+                                    let stroke_c = if !n.is_read { p.accent } else { p.border };
+                                    let fill_c = if n.is_dismissed {
+                                        p.bg_sidebar
+                                    } else {
+                                        p.bg_card
+                                    };
+
+                                    egui::Frame::none()
+                                        .fill(fill_c)
+                                        .stroke(egui::Stroke::new(
+                                            if !n.is_read { 1.2_f32 } else { 1.0_f32 },
+                                            stroke_c,
+                                        ))
+                                        .rounding(egui::Rounding::same(11.0))
+                                        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                                        .show(ui, |ui| {
+                                            // 紧凑概览头行（整行点击即可展开/收起）
+                                            let header_resp = ui
+                                                .horizontal(|ui| {
+                                                    let (av_rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(22.0, 22.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        av_rect.center(),
+                                                        11.0,
+                                                        avatar_color(&n.app_name),
+                                                    );
+                                                    let first_ch: String =
+                                                        n.app_name.chars().take(1).collect();
+                                                    ui.painter().text(
+                                                        av_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        first_ch,
+                                                        egui::FontId::proportional(11.0),
+                                                        egui::Color32::WHITE,
+                                                    );
+
+                                                    if !n.is_read {
+                                                        let (dr, _) = ui.allocate_exact_size(
+                                                            egui::vec2(7.0, 7.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            dr.center(),
+                                                            3.5,
+                                                            p.accent,
+                                                        );
+                                                    }
+
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "通知 · {}",
+                                                            n.app_name
+                                                        ))
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(p.accent),
+                                                    );
+
+                                                    let summary_raw = if n.title.is_empty() {
+                                                        n.text.clone()
+                                                    } else if n.text.is_empty() {
+                                                        n.title.clone()
+                                                    } else {
+                                                        format!("{} — {}", n.title, n.text)
+                                                    };
+                                                    let summary_clean = summary_raw
+                                                        .replace('\r', "")
+                                                        .replace('\n', " ");
+                                                    let preview: String =
+                                                        summary_clean.chars().take(46).collect();
+                                                    let suffix =
+                                                        if summary_clean.chars().count() > 46 {
+                                                            "…"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{}{}",
+                                                            preview, suffix
+                                                        ))
+                                                        .size(12.0)
+                                                        .color(if n.is_dismissed {
+                                                            p.text_muted
+                                                        } else {
+                                                            p.text_primary
+                                                        }),
+                                                    );
+
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let arrow = if expanded {
+                                                                "收起 ▲"
+                                                            } else {
+                                                                "展开 ▼"
+                                                            };
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(
+                                                                        egui::RichText::new(arrow)
+                                                                            .size(10.5)
+                                                                            .color(p.text_muted),
+                                                                    )
+                                                                    .fill(egui::Color32::TRANSPARENT)
+                                                                    .stroke(egui::Stroke::NONE),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                if expanded {
+                                                                    self.expanded_timeline_notifs
+                                                                        .remove(&n.notif_key);
+                                                                } else {
+                                                                    self.expanded_timeline_notifs
+                                                                        .insert(n.notif_key.clone());
+                                                                }
+                                                            }
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    &n.received_time,
+                                                                )
+                                                                .size(10.5)
+                                                                .color(p.text_muted),
+                                                            );
+                                                            if n.is_dismissed {
+                                                                ui.label(
+                                                                    egui::RichText::new("已清除")
+                                                                        .size(10.5)
+                                                                        .color(p.text_muted),
+                                                                );
+                                                            } else if n.is_read {
+                                                                ui.label(
+                                                                    egui::RichText::new("已读")
+                                                                        .size(10.5)
+                                                                        .color(p.text_muted),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                })
+                                                .response;
+
+                                            // 允许点击概览行空白区域也能切换展开
+                                            if header_resp.interact(egui::Sense::click()).clicked()
+                                            {
+                                                if expanded {
+                                                    self.expanded_timeline_notifs
+                                                        .remove(&n.notif_key);
+                                                } else {
+                                                    self.expanded_timeline_notifs
+                                                        .insert(n.notif_key.clone());
+                                                }
+                                            }
+
+                                            // 展开详情区：完整内容 + 快捷回复 + 已读/清除/删除
+                                            if expanded {
+                                                ui.add_space(6.0);
+                                                ui.separator();
+                                                ui.add_space(6.0);
+                                                if !n.title.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(&n.title)
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(p.text_primary),
+                                                    );
+                                                }
+                                                if !n.text.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(&n.text)
+                                                            .size(12.5)
+                                                            .color(p.text_primary),
+                                                    );
+                                                }
+                                                ui.add_space(6.0);
+                                                ui.horizontal(|ui| {
+                                                    if !n.is_read
+                                                        && ui.small_button("标为已读").clicked()
+                                                    {
+                                                        mark_read_keys.push(n.notif_key.clone());
+                                                    }
+                                                    if !n.is_dismissed
+                                                        && n.can_dismiss
+                                                        && ui.small_button("清除(同步手机)").clicked()
+                                                    {
+                                                        actions.push(
+                                                            UiCommand::DismissNotification(
+                                                                n.notif_key.clone(),
+                                                            ),
+                                                        );
+                                                        dismiss_keys.push(n.notif_key.clone());
+                                                    }
+                                                    if ui
+                                                        .small_button(
+                                                            egui::RichText::new("删除记录")
+                                                                .color(p.danger),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        delete_keys.push(n.notif_key.clone());
+                                                    }
+                                                });
+
+                                                if n.can_reply && !n.is_dismissed {
+                                                    ui.add_space(6.0);
+                                                    ui.horizontal(|ui| {
+                                                        let resp = ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut n.reply_draft,
+                                                            )
+                                                            .hint_text(
+                                                                "直接回复这条手机通知...",
+                                                            )
+                                                            .desired_width(
+                                                                ui.available_width() - 74.0,
+                                                            ),
+                                                        );
+                                                        if resp.changed() {
+                                                            draft_updates.push((
+                                                                n.notif_key.clone(),
+                                                                n.reply_draft.clone(),
+                                                            ));
+                                                        }
+                                                        let enter = resp.lost_focus()
+                                                            && ui.input(|i| {
+                                                                i.key_pressed(egui::Key::Enter)
+                                                            });
+                                                        let send_r = egui::Button::new(
+                                                            egui::RichText::new("回复")
+                                                                .color(egui::Color32::WHITE),
+                                                        )
+                                                        .fill(p.accent);
+                                                        if (ui.add_sized([64.0, 26.0], send_r).clicked()
+                                                            || enter)
+                                                            && !n.reply_draft.trim().is_empty()
+                                                        {
+                                                            actions.push(
+                                                                UiCommand::ReplyNotification {
+                                                                    notif_key: n.notif_key.clone(),
+                                                                    reply_text: n
+                                                                        .reply_draft
+                                                                        .trim()
+                                                                        .to_string(),
+                                                                },
+                                                            );
+                                                            mark_read_keys
+                                                                .push(n.notif_key.clone());
+                                                            draft_updates.push((
+                                                                n.notif_key.clone(),
+                                                                String::new(),
+                                                            ));
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    ui.add_space(7.0);
+                                }
+                            }
                         }
                     });
             });
 
+        // 写回通知交互状态
+        if !mark_read_keys.is_empty()
+            || !dismiss_keys.is_empty()
+            || !delete_keys.is_empty()
+            || !draft_updates.is_empty()
+        {
+            let mut g = self.shared.lock().unwrap();
+            for (k, d) in draft_updates {
+                if let Some(item) = g.notifications.iter_mut().find(|n| n.notif_key == k) {
+                    item.reply_draft = d;
+                }
+            }
+            for k in &mark_read_keys {
+                g.mark_notification_read(k);
+            }
+            for k in &dismiss_keys {
+                g.mark_notification_dismissed(k);
+            }
+            for k in &delete_keys {
+                g.delete_notification(k);
+                self.expanded_timeline_notifs.remove(k);
+            }
+        }
+        for act in actions {
+            if matches!(act, UiCommand::ReplyNotification { .. }) {
+                self.show_toast("回复已加密发送");
+            } else if matches!(act, UiCommand::DismissNotification(_)) {
+                self.show_toast("已同步清除手机通知（记录已保留）");
+            }
+            let _ = self.cmd_tx.send(act);
+        }
+
         ui.add_space(10.0);
 
-        card_frame(p)
-            .inner_margin(egui::Margin::same(8.0))
+        // 底部现代聊天 / AI Agent 风格 Composer 输入区（多行大输入框 + 底部工具栏）
+        let mut trigger_send = false;
+        egui::Frame::none()
+            .fill(p.bg_card)
+            .stroke(egui::Stroke::new(1.2_f32, p.border))
+            .rounding(egui::Rounding::same(14.0))
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.chat_input)
-                            .hint_text("输入消息按回车发送，或直接拖入文件...")
-                            .frame(false)
-                            .desired_width(ui.available_width() - 88.0),
-                    );
-                    let enter =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let send_btn = egui::Button::new(
-                        egui::RichText::new("发送")
-                            .color(egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(p.accent);
-                    if (ui.add_sized([76.0, 30.0], send_btn).clicked() || enter)
-                        && !self.chat_input.trim().is_empty()
-                    {
-                        let txt = self.chat_input.trim().to_string();
-                        self.chat_input.clear();
-                        {
-                            let mut g = self.shared.lock().unwrap();
-                            let name = g.device_name.clone();
-                            g.chats.push(ChatItem {
-                                from_pc: true,
-                                sender: name,
-                                text: txt.clone(),
-                                time: now_hms(),
-                            });
+                // 检查 Enter 发送（无 Shift 时），Shift+Enter 保留换行
+                let enter_no_shift = ui.input(|i| {
+                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                });
+
+                egui::ScrollArea::vertical()
+                    .id_salt("composer_input_scroll")
+                    .max_height(64.0)
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut self.chat_input)
+                                .hint_text("输入消息发往手机…（Enter 发送，Shift+Enter 换行，或直接拖入文件）")
+                                .frame(false)
+                                .desired_rows(2)
+                                .desired_width(ui.available_width()),
+                        );
+                        if resp.has_focus() && enter_no_shift {
+                            // 去掉刚才按下 Enter 自动追加的尾随换行并触发发送
+                            if self.chat_input.ends_with('\n') {
+                                self.chat_input.pop();
+                            }
+                            if !self.chat_input.trim().is_empty() {
+                                trigger_send = true;
+                            }
                         }
-                        let _ = self.cmd_tx.send(UiCommand::SendChat(txt));
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let file_btn = egui::Button::new(
+                        egui::RichText::new("+ 发送文件")
+                            .size(12.0)
+                            .color(p.text_primary),
+                    )
+                    .fill(p.bg_card_subtle)
+                    .rounding(egui::Rounding::same(8.0));
+                    if ui.add_sized([92.0, 30.0], file_btn).clicked() {
+                        if let Some(path) = rfd::FileDialog::new().pick_file() {
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("文件")
+                                .to_string();
+                            let _ = self.cmd_tx.send(UiCommand::SendFile(path));
+                            self.show_toast(format!("正在加密发送: {}", fname));
+                        }
                     }
+
+                    let clip_btn = egui::Button::new(
+                        egui::RichText::new("推送剪贴板")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    )
+                    .fill(p.bg_card_subtle)
+                    .rounding(egui::Rounding::same(8.0));
+                    if ui.add_sized([92.0, 30.0], clip_btn).clicked() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            if let Ok(txt) = cb.get_text() {
+                                if !txt.is_empty() {
+                                    let _ = self.cmd_tx.send(UiCommand::PushClipboard(txt));
+                                    self.show_toast("已发送电脑剪贴板到手机");
+                                } else {
+                                    self.show_toast("电脑剪贴板为空");
+                                }
+                            }
+                        }
+                    }
+
+                    ui.label(
+                        egui::RichText::new("支持拖拽图片/文档至窗口")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_send = !self.chat_input.trim().is_empty();
+                        let send_btn = egui::Button::new(
+                            egui::RichText::new("发送")
+                                .size(13.0)
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(if can_send { p.accent } else { p.border })
+                        .rounding(egui::Rounding::same(10.0));
+                        if ui.add_sized([82.0, 32.0], send_btn).clicked() && can_send {
+                            trigger_send = true;
+                        }
+                    });
                 });
             });
+
+        if trigger_send && !self.chat_input.trim().is_empty() {
+            let txt = self.chat_input.trim().to_string();
+            self.chat_input.clear();
+            {
+                let mut g = self.shared.lock().unwrap();
+                let name = g.device_name.clone();
+                g.push_chat(true, false, name, txt.clone());
+            }
+            let _ = self.cmd_tx.send(UiCommand::SendChat(txt));
+        }
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &ThemePalette) {

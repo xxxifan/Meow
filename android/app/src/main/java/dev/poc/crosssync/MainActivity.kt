@@ -42,8 +42,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvHeroSubtitle: TextView
     private lateinit var btnHeroAction: MaterialButton
     private lateinit var switchAutoWake: MaterialSwitch
+    private lateinit var switchClipboard: MaterialSwitch
+    private lateinit var tvClipSub: TextView
+    private lateinit var btnClipOff: MaterialButton
+    private lateinit var btnClipOnDemand: MaterialButton
+    private lateinit var btnClipAuto: MaterialButton
     private lateinit var tvSyncSummary: TextView
 
+    private lateinit var btnToggleTimelineNotifs: MaterialButton
     private lateinit var scrollChat: ScrollView
     private lateinit var chatListContainer: LinearLayout
     private lateinit var etChatInput: EditText
@@ -51,7 +57,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etPcIp: EditText
 
     private var suppressSwitchEvent = false
-    private var lastRenderedChatCount = -1
+    private var suppressClipSwitchEvent = false
+    private var lastRenderedTimelineVersion = -1L
+    private var showNotifsInTimeline = true
+    private val expandedNotifKeys = mutableSetOf<String>()
     private var isForegroundResumed = false
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var autoConnectRunnable: Runnable? = null
@@ -103,8 +112,14 @@ class MainActivity : AppCompatActivity() {
         tvHeroSubtitle = findViewById(R.id.tvHeroSubtitle)
         btnHeroAction = findViewById(R.id.btnHeroAction)
         switchAutoWake = findViewById(R.id.switchAutoWake)
+        switchClipboard = findViewById(R.id.switchClipboard)
+        tvClipSub = findViewById(R.id.tvClipSub)
+        btnClipOff = findViewById(R.id.btnClipOff)
+        btnClipOnDemand = findViewById(R.id.btnClipOnDemand)
+        btnClipAuto = findViewById(R.id.btnClipAuto)
         tvSyncSummary = findViewById(R.id.tvSyncSummary)
 
+        btnToggleTimelineNotifs = findViewById(R.id.btnToggleTimelineNotifs)
         scrollChat = findViewById(R.id.scrollChat)
         chatListContainer = findViewById(R.id.chatListContainer)
         etChatInput = findViewById(R.id.etChatInput)
@@ -119,7 +134,7 @@ class MainActivity : AppCompatActivity() {
             pageChat.visibility = if (item.itemId == R.id.nav_chat) View.VISIBLE else View.GONE
             pageSettings.visibility = if (item.itemId == R.id.nav_settings) View.VISIBLE else View.GONE
             if (item.itemId == R.id.nav_chat) {
-                renderChatBubbles(force = true)
+                renderTimeline(force = true)
             }
             true
         }
@@ -179,8 +194,43 @@ class MainActivity : AppCompatActivity() {
             refreshUi()
         }
 
-        // 首页快捷卡片
-        findViewById<View>(R.id.cardQuickClip).setOnClickListener {
+        // 剪贴板同步开关与模式切换（修改立即同步回 Win 端）
+        val updateClipMode: (String, String) -> Unit = { mode, label ->
+            PocState.clipboardMode = mode
+            if (PocState.lifecycleState.startsWith("ACTIVE")) {
+                startService(Intent(this, SyncSessionService::class.java).apply {
+                    action = SyncSessionService.ACTION_UPDATE_CLIPBOARD_MODE
+                    putExtra(SyncSessionService.EXTRA_CLIPBOARD_MODE, mode)
+                })
+                Toast.makeText(this, "剪贴板已设为$label，并同步到电脑", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "剪贴板已设为$label（连上电脑后生效）", Toast.LENGTH_SHORT).show()
+            }
+            refreshUi()
+        }
+        switchClipboard.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressClipSwitchEvent) return@setOnCheckedChangeListener
+            if (isChecked) {
+                updateClipMode("AUTO_SESSION", "自动同步")
+            } else {
+                updateClipMode("OFF", "关闭")
+            }
+        }
+        btnClipOff.setOnClickListener { updateClipMode("OFF", "关闭") }
+        btnClipOnDemand.setOnClickListener { updateClipMode("ON_DEMAND", "按需同步") }
+        btnClipAuto.setOnClickListener { updateClipMode("AUTO_SESSION", "自动同步") }
+
+        findViewById<View>(R.id.cardQuickFile).setOnClickListener {
+            filePicker.launch(arrayOf("*/*"))
+        }
+
+        // 消息与文件页：通知概览过滤、快捷剪贴板发送、文件与消息发送
+        btnToggleTimelineNotifs.setOnClickListener {
+            showNotifsInTimeline = !showNotifsInTimeline
+            btnToggleTimelineNotifs.text = if (showNotifsInTimeline) "✓ 含通知概览" else "仅消息与文件"
+            renderTimeline(force = true)
+        }
+        findViewById<View>(R.id.btnSendClipQuick).setOnClickListener {
             if (!PocState.lifecycleState.startsWith("ACTIVE")) {
                 Toast.makeText(this, "请先连接电脑", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -190,12 +240,6 @@ class MainActivity : AppCompatActivity() {
             })
             Toast.makeText(this, "已发送当前剪贴板到电脑", Toast.LENGTH_SHORT).show()
         }
-
-        findViewById<View>(R.id.cardQuickFile).setOnClickListener {
-            filePicker.launch(arrayOf("*/*"))
-        }
-
-        // 消息与文件页发送操作
         findViewById<View>(R.id.btnPickFile).setOnClickListener {
             filePicker.launch(arrayOf("*/*"))
         }
@@ -398,13 +442,30 @@ class MainActivity : AppCompatActivity() {
             PocState.lifecycleState == "RECONNECTING"
         suppressSwitchEvent = false
 
-        // 4. 同步策略摘要
+        // 4. 同步剪贴板开关与策略摘要（双端实时保持一致）
         val notifStr = if (PocState.notificationsMode == "OFF") "已暂停" else "已开启（支持桌面回复）"
         val clipStr = when (PocState.clipboardMode) {
             "OFF" -> "已关闭"
-            "AUTO_SESSION" -> "临时自动同步"
+            "AUTO_SESSION" -> "自动同步"
             else -> "按需同步"
         }
+        suppressClipSwitchEvent = true
+        switchClipboard.isChecked = PocState.clipboardMode != "OFF"
+        suppressClipSwitchEvent = false
+        tvClipSub.text = "当前：$clipStr · 修改实时同步回电脑端"
+
+        val activeBg = Color.parseColor("#2563EB")
+        val inactiveBg = Color.parseColor("#E2E8F0")
+        val activeFg = Color.WHITE
+        val inactiveFg = Color.parseColor("#475569")
+        val styleModeBtn: (MaterialButton, Boolean) -> Unit = { btn, selected ->
+            btn.setBackgroundColor(if (selected) activeBg else inactiveBg)
+            btn.setTextColor(if (selected) activeFg else inactiveFg)
+        }
+        styleModeBtn(btnClipOff, PocState.clipboardMode == "OFF")
+        styleModeBtn(btnClipOnDemand, PocState.clipboardMode == "ON_DEMAND")
+        styleModeBtn(btnClipAuto, PocState.clipboardMode == "AUTO_SESSION")
+
         tvSyncSummary.text = "通知同步：$notifStr\n剪贴板策略：$clipStr"
 
         // 5. 若最新拿到了 PC IP 则同步保存到偏好
@@ -417,75 +478,266 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (pageChat.visibility == View.VISIBLE) {
-            renderChatBubbles(force = false)
+            renderTimeline(force = false)
         }
     }
 
-    private fun renderChatBubbles(force: Boolean) {
-        val list = PocState.getChats()
-        if (!force && list.size == lastRenderedChatCount) return
-        lastRenderedChatCount = list.size
+    private fun appAvatarColor(name: String): Int {
+        val palette = intArrayOf(
+            Color.parseColor("#3B82F6"),
+            Color.parseColor("#10B981"),
+            Color.parseColor("#8B5CF6"),
+            Color.parseColor("#F59E0B"),
+            Color.parseColor("#EC4899"),
+            Color.parseColor("#06B6D4")
+        )
+        var h = 0
+        for (c in name) h += c.code
+        return palette[kotlin.math.abs(h) % palette.size]
+    }
+
+    private fun renderTimeline(force: Boolean) {
+        val ver = PocState.getTimelineVersion()
+        if (!force && ver == lastRenderedTimelineVersion) return
+        lastRenderedTimelineVersion = ver
         chatListContainer.removeAllViews()
 
+        val list = PocState.getTimeline(includeNotifications = showNotifsInTimeline)
         if (list.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "暂无互传消息\n在下方输入文字或点「+ 文件」发送图片和文档到电脑"
+                text = "暂无互传消息与通知记录\n在下方输入多行内容或点「+ 文件」发往电脑\n手机通知也会以可展开概览出现在这里"
                 gravity = Gravity.CENTER
                 alpha = 0.6f
-                setPadding(32, 160, 32, 32)
+                setPadding(32, 140, 32, 32)
             }
             chatListContainer.addView(empty)
             return
         }
 
         val density = resources.displayMetrics.density
-        val padH = (14 * density).toInt()
-        val padV = (10 * density).toInt()
-        val marginV = (6 * density).toInt()
+        val dp = { v: Int -> (v * density).toInt() }
 
-        for (item in list) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = if (item.fromPhone) Gravity.END else Gravity.START
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, marginV, 0, marginV) }
-            }
+        for (entry in list) {
+            when (entry) {
+                is TimelineEntry.Chat -> {
+                    val item = entry.item
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = if (item.fromPhone) Gravity.END else Gravity.START
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { setMargins(0, dp(5), 0, dp(5)) }
+                    }
 
-            val bubble = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(padH, padV, padH, padV)
-                background = GradientDrawable().apply {
-                    cornerRadius = 16 * density
-                    setColor(
-                        if (item.fromPhone) Color.parseColor("#2563EB")
-                        else Color.parseColor("#273043")
-                    )
+                    val bubble = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(14), dp(10), dp(14), dp(10))
+                        background = GradientDrawable().apply {
+                            cornerRadius = 16 * density
+                            setColor(
+                                if (item.fromPhone) Color.parseColor("#2563EB")
+                                else Color.parseColor("#273043")
+                            )
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+
+                    val prefix = if (item.isFile) "[文件] " else ""
+                    val meta = TextView(this).apply {
+                        text = "$prefix${item.sender} · ${item.time}"
+                        textSize = 10.5f
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                    }
+                    val body = TextView(this).apply {
+                        text = item.text
+                        textSize = 14f
+                        setTextColor(Color.WHITE)
+                        setPadding(0, dp(3), 0, 0)
+                    }
+                    bubble.addView(meta)
+                    bubble.addView(body)
+                    row.addView(bubble)
+                    chatListContainer.addView(row)
                 }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            }
 
-            val meta = TextView(this).apply {
-                text = "${item.sender} · ${item.time}"
-                textSize = 10.5f
-                setTextColor(Color.parseColor("#CBD5E1"))
+                is TimelineEntry.Notif -> {
+                    val n = entry.item
+                    val expanded = expandedNotifKeys.contains(n.notifKey)
+
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = GradientDrawable().apply {
+                            cornerRadius = 14 * density
+                            setColor(
+                                if (n.isDismissed) Color.parseColor("#1A202C")
+                                else Color.parseColor("#1E293B")
+                            )
+                            setStroke(
+                                dp(1),
+                                if (!n.isRead) Color.parseColor("#3B82F6")
+                                else Color.parseColor("#334155")
+                            )
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { setMargins(0, dp(5), 0, dp(5)) }
+                        isClickable = true
+                        setOnClickListener {
+                            if (expanded) expandedNotifKeys.remove(n.notifKey)
+                            else expandedNotifKeys.add(n.notifKey)
+                            renderTimeline(force = true)
+                        }
+                    }
+
+                    // 紧凑概览头行
+                    val topRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+
+                    val avatar = TextView(this).apply {
+                        text = n.appName.take(1)
+                        textSize = 11f
+                        setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(appAvatarColor(n.appName))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply {
+                            marginEnd = dp(8)
+                        }
+                    }
+                    topRow.addView(avatar)
+
+                    if (!n.isRead) {
+                        val unreadDot = View(this).apply {
+                            background = GradientDrawable().apply {
+                                shape = GradientDrawable.OVAL
+                                setColor(Color.parseColor("#3B82F6"))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                                marginEnd = dp(6)
+                            }
+                        }
+                        topRow.addView(unreadDot)
+                    }
+
+                    val statusTag = when {
+                        n.isDismissed -> " · 已清除"
+                        n.isRead -> " · 已读"
+                        else -> " · 未读"
+                    }
+                    val headerText = TextView(this).apply {
+                        text = "通知 · ${n.appName}$statusTag"
+                        textSize = 11.5f
+                        setTextColor(
+                            if (n.isDismissed) Color.parseColor("#94A3B8")
+                            else Color.parseColor("#60A5FA")
+                        )
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    topRow.addView(headerText)
+
+                    val rightMeta = TextView(this).apply {
+                        text = "${n.time} ${if (expanded) "▲" else "▼"}"
+                        textSize = 10.5f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                    }
+                    topRow.addView(rightMeta)
+                    card.addView(topRow)
+
+                    // 摘要预览（未展开为单行概览，展开为完整标题+正文）
+                    if (!expanded) {
+                        val summaryRaw = when {
+                            n.title.isBlank() -> n.text
+                            n.text.isBlank() -> n.title
+                            else -> "${n.title} — ${n.text}"
+                        }.replace("\n", " ")
+                        val preview = TextView(this).apply {
+                            text = if (summaryRaw.length > 52) summaryRaw.take(52) + "…" else summaryRaw
+                            textSize = 12.5f
+                            maxLines = 1
+                            setTextColor(
+                                if (n.isDismissed) Color.parseColor("#94A3B8")
+                                else Color.parseColor("#E2E8F0")
+                            )
+                            setPadding(0, dp(4), 0, 0)
+                        }
+                        card.addView(preview)
+                    } else {
+                        if (n.title.isNotBlank()) {
+                            card.addView(TextView(this).apply {
+                                text = n.title
+                                textSize = 13.5f
+                                setTypeface(null, android.graphics.Typeface.BOLD)
+                                setTextColor(Color.WHITE)
+                                setPadding(0, dp(6), 0, 0)
+                            })
+                        }
+                        if (n.text.isNotBlank()) {
+                            card.addView(TextView(this).apply {
+                                text = n.text
+                                textSize = 13f
+                                setTextColor(Color.parseColor("#E2E8F0"))
+                                setPadding(0, dp(4), 0, 0)
+                            })
+                        }
+
+                        // 展开后的三操作按钮：已读 / 清除(同步) / 删除记录
+                        val btnRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            setPadding(0, dp(8), 0, 0)
+                        }
+                        val makeChip = { label: String, fg: Int, bg: Int, onClick: () -> Unit ->
+                            TextView(this).apply {
+                                text = label
+                                textSize = 11.5f
+                                setTextColor(fg)
+                                setPadding(dp(10), dp(5), dp(10), dp(5))
+                                background = GradientDrawable().apply {
+                                    cornerRadius = 8 * density
+                                    setColor(bg)
+                                }
+                                layoutParams = LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                ).apply { marginEnd = dp(8) }
+                                setOnClickListener { onClick() }
+                            }
+                        }
+
+                        if (!n.isRead) {
+                            btnRow.addView(makeChip("已读", Color.parseColor("#93C5FD"), Color.parseColor("#1E3A8A")) {
+                                PocState.markNotificationRead(n.notifKey)
+                            })
+                        }
+                        if (!n.isDismissed && n.canDismiss) {
+                            btnRow.addView(makeChip("清除(同步)", Color.WHITE, Color.parseColor("#334155")) {
+                                CrossSyncNotificationListenerService.dismissNotification(n.notifKey)
+                                Toast.makeText(this, "已清除手机通知（记录已保留）", Toast.LENGTH_SHORT).show()
+                            })
+                        }
+                        btnRow.addView(makeChip("删除记录", Color.parseColor("#FCA5A5"), Color.parseColor("#451A1A")) {
+                            expandedNotifKeys.remove(n.notifKey)
+                            PocState.deleteNotification(n.notifKey)
+                        })
+                        card.addView(btnRow)
+                    }
+
+                    chatListContainer.addView(card)
+                }
             }
-            val body = TextView(this).apply {
-                text = item.text
-                textSize = 14f
-                setTextColor(Color.WHITE)
-                setPadding(0, (3 * density).toInt(), 0, 0)
-            }
-            bubble.addView(meta)
-            bubble.addView(body)
-            row.addView(bubble)
-            chatListContainer.addView(row)
         }
 
-        scrollChat.post { scrollChat.fullScroll(View.FOCUS_DOWN) }
+        if (!force) {
+            scrollChat.post { scrollChat.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 }

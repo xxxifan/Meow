@@ -388,17 +388,17 @@ async fn handle_tcp_client(
                             "[文件] 接收完成: {} -> {} (SHA-256 校验={})",
                             inc.file_name, saved_str, ok
                         ));
-                        g.chats.push(crate::app_state::ChatItem {
-                            from_pc: false,
-                            sender: device_name.clone(),
-                            text: format!(
-                                "[收到加密文件] {} ({:.1} KB) {}",
+                        g.push_chat(
+                            false,
+                            true,
+                            device_name.clone(),
+                            format!(
+                                "{} ({:.1} KB) {}",
                                 inc.file_name,
                                 inc.expected_size as f64 / 1024.0,
-                                if ok { "· 已保存" } else { "· 校验异常" }
+                                if ok { "· 已加密保存" } else { "· 校验异常" }
                             ),
-                            time: crate::app_state::now_hms(),
-                        });
+                        );
                         drop(g);
                         let _ = out_tx.send(OutboundTcpPacket::Control(
                             ControlMessage::FileComplete {
@@ -494,11 +494,11 @@ pub async fn send_tcp_file(
         file_name, total_size
     ));
     let dev = g.device_name.clone();
-    g.chats.push(crate::app_state::ChatItem {
-        from_pc: true,
-        sender: dev,
-        text: format!("[已加密发送文件] {} ({:.1} KB)", file_name, total_size as f64 / 1024.0),
-        time: crate::app_state::now_hms(),
-    });
+    g.push_chat(
+        true,
+        true,
+        dev,
+        format!("{} ({:.1} KB) · 已加密发送", file_name, total_size as f64 / 1024.0),
+    );
     Ok(())
 }

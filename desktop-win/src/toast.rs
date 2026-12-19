@@ -77,17 +77,23 @@ pub fn show_phone_notification_toast(
         <actions>
             <input id="replyBox" type="text" placeHolderContent="输入回复直接发送至手机..." />
             <action content="回复" activationType="foreground" arguments="reply" hint-inputId="replyBox" />
-            <action content="清除" activationType="foreground" arguments="dismiss" />
+            <action content="已读" activationType="foreground" arguments="read" />
+            <action content="同步清除" activationType="foreground" arguments="dismiss" />
         </actions>
         "#
     } else if can_dismiss {
         r#"
         <actions>
+            <action content="标为已读" activationType="foreground" arguments="read" />
             <action content="在手机上清除" activationType="foreground" arguments="dismiss" />
         </actions>
         "#
     } else {
-        ""
+        r#"
+        <actions>
+            <action content="标为已读" activationType="foreground" arguments="read" />
+        </actions>
+        "#
     };
 
     let xml_str = format!(
@@ -132,6 +138,8 @@ pub fn show_phone_notification_toast(
                                 }
                             }
                         }
+                    } else if arg_str == "read" {
+                        let _ = cmd_tx.send(UiCommand::MarkNotificationRead(key_for_cb.clone()));
                     } else if arg_str == "dismiss" {
                         let _ = cmd_tx.send(UiCommand::DismissNotification(key_for_cb.clone()));
                     }

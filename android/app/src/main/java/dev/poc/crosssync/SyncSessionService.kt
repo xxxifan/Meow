@@ -56,6 +56,7 @@ class SyncSessionService : Service() {
         const val ACTION_STOP_TO_STANDBY = "dev.poc.crosssync.STOP_TO_STANDBY_V2"
         const val ACTION_STOP_TO_DEEP_OFF = "dev.poc.crosssync.STOP_TO_DEEP_OFF_V2"
         const val ACTION_PUSH_CLIPBOARD = "dev.poc.crosssync.PUSH_CLIPBOARD_V2"
+        const val ACTION_UPDATE_CLIPBOARD_MODE = "dev.poc.crosssync.UPDATE_CLIPBOARD_MODE_V2"
         const val ACTION_SEND_CHAT = "dev.poc.crosssync.SEND_CHAT_V2"
         const val ACTION_SEND_FILE_URI = "dev.poc.crosssync.SEND_FILE_URI_V2"
 
@@ -63,6 +64,7 @@ class SyncSessionService : Service() {
         const val EXTRA_LAN_PORT = "lan_port"
         const val EXTRA_CHAT_TEXT = "chat_text"
         const val EXTRA_FILE_URI = "file_uri"
+        const val EXTRA_CLIPBOARD_MODE = "clipboard_mode"
 
         private const val CHANNEL_SESSION = "crosssync_session"
         private const val CHANNEL_MSG = "crosssync_msg"
@@ -160,6 +162,24 @@ class SyncSessionService : Service() {
             }
             ACTION_PUSH_CLIPBOARD -> {
                 pushCurrentClipboard()
+                return START_STICKY
+            }
+            ACTION_UPDATE_CLIPBOARD_MODE -> {
+                val mode = intent.getStringExtra(EXTRA_CLIPBOARD_MODE) ?: "ON_DEMAND"
+                val leaseSec = if (mode == "AUTO_SESSION") 1800 else 0
+                PocState.clipboardMode = mode
+                updateAutoClipboardListener(mode == "AUTO_SESSION", leaseSec)
+                PocState.notifyUi()
+                // 同步回 Windows 端
+                enqueueOutboundControl(JSONObject().apply {
+                    put("type", "FeatureConfigUpdate")
+                    put("features", JSONObject().apply {
+                        put("notifications_mode", PocState.notificationsMode)
+                        put("clipboard_mode", mode)
+                        put("clipboard_lease_sec", leaseSec)
+                    })
+                })
+                PocState.log("[剪贴板] 本机切换策略 -> $mode，已同步回电脑端")
                 return START_STICKY
             }
             ACTION_SEND_CHAT -> {
@@ -935,7 +955,12 @@ class SyncSessionService : Service() {
             val actualHash = WakeCrypto.sha256Hex(inc.file.readBytes())
             val ok = actualHash.equals(inc.expectedSha256, ignoreCase = true)
             PocState.log("[文件] 接收完成: ${inc.fileName} -> ${inc.file.absolutePath} (SHA-256=$ok)")
-            PocState.addChat(false, PocState.peerDeviceName ?: "电脑", "[收到加密文件] ${inc.fileName} (${inc.expectedSize / 1024} KB)")
+            PocState.addChat(
+                fromPhone = false,
+                sender = PocState.peerDeviceName ?: "电脑",
+                text = "${inc.fileName} (${inc.expectedSize / 1024} KB) · 已加密保存",
+                isFile = true
+            )
             showIncomingMessageNotification("CrossSync 文件接收", "${inc.fileName} (${if (ok) "校验通过" else "校验失败"})")
             enqueueOutboundControl(JSONObject().apply {
                 put("type", "FileComplete")
@@ -1074,7 +1099,12 @@ class SyncSessionService : Service() {
                             offset += len
                         }
                         PocState.log("[文件] 🔒 已加密发送 $fileName (${bytes.size} bytes)")
-                        PocState.addChat(true, "本机", "[已发送文件] $fileName (${bytes.size / 1024} KB)")
+                        PocState.addChat(
+                            fromPhone = true,
+                            sender = "本机",
+                            text = "$fileName (${bytes.size / 1024} KB) · 已加密发送",
+                            isFile = true
+                        )
                     }.onFailure {
                         PocState.log("[文件] 分块发送失败: ${it.message}")
                     }

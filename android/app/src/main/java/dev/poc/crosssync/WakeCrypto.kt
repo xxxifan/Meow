@@ -230,11 +230,30 @@ class E2eeSession(
 }
 
 data class ChatEntry(
+    val seqId: Long,
     val fromPhone: Boolean,
+    val isFile: Boolean,
     val sender: String,
     val text: String,
     val time: String
 )
+
+data class NotificationRecord(
+    val seqId: Long,
+    val notifKey: String,
+    val appName: String,
+    val title: String,
+    val text: String,
+    val canDismiss: Boolean,
+    var isRead: Boolean = false,
+    var isDismissed: Boolean = false,
+    val time: String
+)
+
+sealed class TimelineEntry(val seqId: Long) {
+    class Chat(val item: ChatEntry) : TimelineEntry(item.seqId)
+    class Notif(val item: NotificationRecord) : TimelineEntry(item.seqId)
+}
 
 object PocState {
     @Volatile var lifecycleState: String = "DEEP_OFF"
@@ -246,20 +265,128 @@ object PocState {
     @Volatile var lastPeerAddress: String? = null
     @Volatile var lastLanEndpoint: String? = null
 
+    private val seqCounter = java.util.concurrent.atomic.AtomicLong(1L)
+    private val timelineVersion = java.util.concurrent.atomic.AtomicLong(1L)
     private val chats = CopyOnWriteArrayList<ChatEntry>()
+    private val notifications = CopyOnWriteArrayList<NotificationRecord>()
     private val logs = CopyOnWriteArrayList<String>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
-    fun addChat(fromPhone: Boolean, sender: String, text: String) {
-        chats.add(ChatEntry(fromPhone, sender, text, fmt.format(Date())))
+    fun getTimelineVersion(): Long = timelineVersion.get()
+
+    fun addChat(fromPhone: Boolean, sender: String, text: String, isFile: Boolean = false) {
+        val seq = seqCounter.getAndIncrement()
+        chats.add(ChatEntry(seq, fromPhone, isFile, sender, text, fmt.format(Date())))
         while (chats.size > 200) {
             chats.removeAt(0)
         }
+        timelineVersion.incrementAndGet()
         notifyChanged()
     }
 
+    fun upsertNotification(
+        notifKey: String,
+        appName: String,
+        title: String,
+        text: String,
+        canDismiss: Boolean
+    ) {
+        val existingIdx = notifications.indexOfFirst { it.notifKey == notifKey }
+        if (existingIdx >= 0) {
+            val old = notifications[existingIdx]
+            val changed = old.title != title || old.text != text
+            notifications[existingIdx] = old.copy(
+                appName = appName,
+                title = title,
+                text = text,
+                canDismiss = canDismiss,
+                isDismissed = false,
+                isRead = if (changed) false else old.isRead,
+                time = if (changed) fmt.format(Date()) else old.time
+            )
+        } else {
+            val seq = seqCounter.getAndIncrement()
+            notifications.add(
+                NotificationRecord(
+                    seqId = seq,
+                    notifKey = notifKey,
+                    appName = appName,
+                    title = title,
+                    text = text,
+                    canDismiss = canDismiss,
+                    isRead = false,
+                    isDismissed = false,
+                    time = fmt.format(Date())
+                )
+            )
+            while (notifications.size > 200) {
+                notifications.removeAt(0)
+            }
+        }
+        timelineVersion.incrementAndGet()
+        notifyChanged()
+    }
+
+    fun markNotificationRead(notifKey: String) {
+        var changed = false
+        for (i in notifications.indices) {
+            val item = notifications[i]
+            if (notifKey == "*" || item.notifKey == notifKey) {
+                if (!item.isRead) {
+                    notifications[i] = item.copy(isRead = true)
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            timelineVersion.incrementAndGet()
+            notifyChanged()
+        }
+    }
+
+    fun markNotificationDismissed(notifKey: String) {
+        var changed = false
+        for (i in notifications.indices) {
+            val item = notifications[i]
+            if (notifKey == "*" || item.notifKey == notifKey) {
+                if (!item.isDismissed || !item.isRead) {
+                    notifications[i] = item.copy(isDismissed = true, isRead = true)
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            timelineVersion.incrementAndGet()
+            notifyChanged()
+        }
+    }
+
+    fun deleteNotification(notifKey: String) {
+        val removed = if (notifKey == "*") {
+            val had = notifications.isNotEmpty()
+            notifications.clear()
+            had
+        } else {
+            notifications.removeAll { it.notifKey == notifKey }
+        }
+        if (removed) {
+            timelineVersion.incrementAndGet()
+            notifyChanged()
+        }
+    }
+
     fun getChats(): List<ChatEntry> = chats.toList()
+
+    fun getTimeline(includeNotifications: Boolean = true): List<TimelineEntry> {
+        val list = ArrayList<TimelineEntry>(chats.size + if (includeNotifications) notifications.size else 0)
+        for (c in chats) list.add(TimelineEntry.Chat(c))
+        if (includeNotifications) {
+            for (n in notifications) list.add(TimelineEntry.Notif(n))
+        }
+        list.sortBy { it.seqId }
+        return list
+    }
 
     fun log(msg: String) {
         val line = "[${fmt.format(Date())}] $msg"
@@ -286,6 +413,10 @@ object PocState {
 
     fun removeListener(l: () -> Unit) {
         listeners.remove(l)
+    }
+
+    fun notifyUi() {
+        notifyChanged()
     }
 
     private fun notifyChanged() {

@@ -56,13 +56,21 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
         }
 
         fun dismissNotification(key: String) {
-            val svc = instance ?: return
-            if (key == "*") {
-                svc.cancelAllNotifications()
-            } else {
-                svc.cancelNotification(key)
+            val svc = instance
+            if (svc != null) {
+                if (key == "*") {
+                    svc.cancelAllNotifications()
+                } else {
+                    svc.cancelNotification(key)
+                }
             }
-            replyHandles.remove(key)
+            if (key == "*") {
+                replyHandles.clear()
+            } else {
+                replyHandles.remove(key)
+            }
+            // 同步清除通知后保留记录，仅标为已清除+已读
+            PocState.markNotificationDismissed(key)
         }
     }
 
@@ -116,6 +124,14 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
             packageManager.getApplicationLabel(ai).toString()
         }.getOrDefault(sbn.packageName)
 
+        PocState.upsertNotification(
+            notifKey = sbn.key,
+            appName = appName,
+            title = title,
+            text = text,
+            canDismiss = sbn.isClearable
+        )
+
         val json = JSONObject().apply {
             put("type", "NotificationPost")
             put("notif_key", sbn.key)
@@ -132,6 +148,7 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         sbn ?: return
         replyHandles.remove(sbn.key)
+        PocState.markNotificationDismissed(sbn.key)
         if (PocState.notificationsMode == "OFF") return
         val json = JSONObject().apply {
             put("type", "NotificationRemove")

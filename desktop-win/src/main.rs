@@ -13,7 +13,7 @@ mod tray;
 mod wifi_direct;
 
 use anyhow::Result;
-use app_state::{now_hms, AppSharedState, ChatItem, NotificationItem, SharedState, UiCommand};
+use app_state::{now_hms, AppSharedState, NotificationItem, SharedState, UiCommand};
 use base64::Engine;
 use ble::BleServer;
 use capabilities::LocalCapabilities;
@@ -171,14 +171,22 @@ fn spawn_backend_engine(
                         if let Some(existing) =
                             g.notifications.iter_mut().find(|n| n.notif_key == notif_key)
                         {
+                            let content_changed = existing.title != title || existing.text != text;
                             existing.title = title.clone();
                             existing.text = text.clone();
                             existing.can_reply = can_reply;
-                            existing.received_time = now_hms();
+                            existing.can_dismiss = can_dismiss;
+                            existing.is_dismissed = false;
+                            if content_changed {
+                                existing.is_read = false;
+                                existing.received_time = now_hms();
+                            }
                         } else {
+                            let seq_id = g.alloc_seq();
                             g.notifications.insert(
                                 0,
                                 NotificationItem {
+                                    seq_id,
                                     notif_key: notif_key.clone(),
                                     package_name,
                                     app_name: app_name.clone(),
@@ -186,6 +194,8 @@ fn spawn_backend_engine(
                                     text: text.clone(),
                                     can_reply,
                                     can_dismiss,
+                                    is_read: false,
+                                    is_dismissed: false,
                                     reply_draft: String::new(),
                                     received_time: now_hms(),
                                 },
@@ -208,8 +218,17 @@ fn spawn_backend_engine(
                 }
                 ControlMessage::NotificationRemove { notif_key } => {
                     let mut g = shared_in.lock().unwrap();
-                    g.notifications.retain(|n| n.notif_key != notif_key);
-                    g.push_log(format!("[通知移除 <- {}] {}", transport, notif_key));
+                    // 手机侧清除通知时：保留通知记录，仅标记为已清除+已读
+                    g.mark_notification_dismissed(&notif_key);
+                    g.push_log(format!("[通知同步清除 <- {}] {}（已保留记录）", transport, notif_key));
+                }
+                ControlMessage::FeatureConfigUpdate { features } => {
+                    let mut g = shared_in.lock().unwrap();
+                    g.features = features.clone();
+                    g.push_log(format!(
+                        "[同步策略 <- {}] 手机端已更新: 通知={} 剪贴板={}",
+                        transport, features.notifications_mode, features.clipboard_mode
+                    ));
                 }
                 ControlMessage::NotificationReplyResult {
                     notif_key,
@@ -231,7 +250,7 @@ fn spawn_backend_engine(
                     if is_sensitive {
                         g.push_log("[剪贴板] 收到敏感内容标记，已拦截");
                     } else {
-                        g.last_clipboard_from_phone = text.clone();
+                        g.record_clipboard(true, origin_device.clone(), text.clone());
                         g.push_log(format!(
                             "[剪贴板 <- {}] 来自 {} ({} 字符)，已写入电脑剪贴板",
                             transport,
@@ -247,12 +266,7 @@ fn spawn_backend_engine(
                 ControlMessage::ChatMessage { sender, text } => {
                     let mut g = shared_in.lock().unwrap();
                     g.push_log(format!("[消息 <- {}] {}: {}", transport, sender, text));
-                    g.chats.push(ChatItem {
-                        from_pc: false,
-                        sender,
-                        text,
-                        time: now_hms(),
-                    });
+                    g.push_chat(false, false, sender, text);
                 }
                 ControlMessage::RequestWifiDirect { reason } => {
                     let allow_auto = shared_in.lock().unwrap().config.auto_wifi_direct;
@@ -469,7 +483,12 @@ fn spawn_backend_engine(
                     .await;
                 }
                 UiCommand::PushClipboard(text) => {
-                    let dev = shared_cmd.lock().unwrap().device_name.clone();
+                    let dev = {
+                        let mut g = shared_cmd.lock().unwrap();
+                        let d = g.device_name.clone();
+                        g.record_clipboard(false, d.clone(), text.clone());
+                        d
+                    };
                     let hash = sha256_hex(text.as_bytes());
                     route_control(
                         &tcp_cmd,
@@ -506,6 +525,7 @@ fn spawn_backend_engine(
                     notif_key,
                     reply_text,
                 } => {
+                    shared_cmd.lock().unwrap().mark_notification_read(&notif_key);
                     route_control(
                         &tcp_cmd,
                         &ble_cmd,
@@ -518,6 +538,10 @@ fn spawn_backend_engine(
                     .await;
                 }
                 UiCommand::DismissNotification(notif_key) => {
+                    shared_cmd
+                        .lock()
+                        .unwrap()
+                        .mark_notification_dismissed(&notif_key);
                     route_control(
                         &tcp_cmd,
                         &ble_cmd,
@@ -525,6 +549,9 @@ fn spawn_backend_engine(
                         ControlMessage::NotificationDismiss { notif_key },
                     )
                     .await;
+                }
+                UiCommand::MarkNotificationRead(notif_key) => {
+                    shared_cmd.lock().unwrap().mark_notification_read(&notif_key);
                 }
                 UiCommand::StartWifiDirect => {
                     let res = wd_cmd.lock().unwrap().start_go();
