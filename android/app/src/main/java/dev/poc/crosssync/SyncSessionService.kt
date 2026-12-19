@@ -71,6 +71,29 @@ class SyncSessionService : Service() {
 
         @Volatile
         private var activeInstance: SyncSessionService? = null
+        @Volatile
+        private var wakeLock: android.os.PowerManager.WakeLock? = null
+
+        @Synchronized
+        fun acquireShortWakeLock(context: Context, timeoutMs: Long = 15_000L) {
+            runCatching {
+                if (wakeLock == null) {
+                    val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                    wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "CrossSync:ScreenOffWake")
+                    wakeLock?.setReferenceCounted(false)
+                }
+                wakeLock?.acquire(timeoutMs)
+            }
+        }
+
+        @Synchronized
+        fun releaseShortWakeLock() {
+            runCatching {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock?.release()
+                }
+            }
+        }
 
         fun sendOutbound(json: JSONObject) {
             activeInstance?.enqueueOutboundControl(json)
@@ -286,6 +309,11 @@ class SyncSessionService : Service() {
                 updateForegroundText("🔒 $transportLabel 端到端加密已连接 ($hostIp)")
                 PocState.log("[$transportLabel] 🔒 P-256 ECDH + AES-256-GCM 双向加密建立成功！")
 
+                // 50 秒读超时：PC 每 20 秒主动下发加密 Ping，既维持息屏不断连，又确保 PC 离线时迅速退出僵尸状态重挂 L1
+                sock.soTimeout = 50_000
+                // 握手完成，释放息屏唤醒时的短时 CPU WakeLock 以省电
+                releaseShortWakeLock()
+
                 startTcpHeartbeat()
                 if (PocState.notificationsMode != "OFF") {
                     CrossSyncNotificationListenerService.requestBind(this)
@@ -306,6 +334,8 @@ class SyncSessionService : Service() {
                 val stillRunning = PocState.lifecycleState != "HARDWARE_STANDBY" &&
                     PocState.lifecycleState != "DEEP_OFF"
                 if (stillRunning) {
+                    // 息屏断连时短暂持有 10s CPU 锁，确保重连失败能 100% 走完退潮并重新注册 L1 硬件唤醒，不半路睡死
+                    acquireShortWakeLock(this, 10_000L)
                     if (everEstablished && transportLabel == "LAN" && reconnectAttempt < 1) {
                         // 断开瞬间立刻退出“已连接”显示，切换为重连态，杜绝假在线！
                         PocState.updateState("RECONNECTING", "NONE", false)
@@ -1018,6 +1048,7 @@ class SyncSessionService : Service() {
     @SuppressLint("MissingPermission")
     private fun teardownToState(targetState: String, reason: String) {
         PocState.log("[退潮] 执行清理 -> $targetState ($reason)")
+        releaseShortWakeLock()
         stopTcpHeartbeat()
         updateAutoClipboardListener(false, 0)
         stopActiveGattScan()

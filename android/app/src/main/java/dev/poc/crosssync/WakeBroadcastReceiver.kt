@@ -39,6 +39,8 @@ class WakeBroadcastReceiver : BroadcastReceiver() {
             PocState.log(
                 "[Wake v2] 蓝牙芯片硬件唤醒命中！tag=${parsed.tagHex} | PC_LAN=${parsed.lanIp ?: "无"}:${parsed.lanPort}"
             )
+            // 息屏唤醒时短暂持有一把 15s 自动超时的 CPU WakeLock（绝不亮屏），防止建连中途 CPU 立刻睡去
+            SyncSessionService.acquireShortWakeLock(context, 15_000L)
             PocState.updateState("WAKING", "NONE", false)
             StandbyManager.disableHardwareStandby(context, markDeepOff = false)
 

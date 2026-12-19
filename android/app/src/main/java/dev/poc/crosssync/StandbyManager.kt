@@ -31,13 +31,9 @@ object StandbyManager {
             return false
         }
 
-        // 按 CompanyId(0xFFFF) + 魔数前缀 "CS\x02" 做蓝牙芯片级硬件过滤
-        val data = ByteArray(17)
-        val mask = ByteArray(17)
-        System.arraycopy(WakeCrypto.BLE_WAKE_MAGIC_V2, 0, data, 0, 3)
-        mask[0] = 0xFF.toByte()
-        mask[1] = 0xFF.toByte()
-        mask[2] = 0xFF.toByte()
+        // 仅用 3 字节紧凑前缀匹配 CompanyId(0xFFFF) + "CS\x02"，确保高通/三星息屏硬件过滤 100% 命中
+        val data = WakeCrypto.BLE_WAKE_MAGIC_V2.copyOf()
+        val mask = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte())
 
         val filter = ScanFilter.Builder()
             .setManufacturerData(WakeCrypto.BLE_COMPANY_ID, data, mask)
@@ -46,6 +42,8 @@ object StandbyManager {
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
             .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+            .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
             .build()
 
         return try {

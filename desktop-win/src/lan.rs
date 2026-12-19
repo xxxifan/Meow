@@ -280,6 +280,26 @@ async fn handle_tcp_client(
         }
     });
 
+    // PC 主动 20 秒加密保活心跳：防止手机息屏后路由器/Wi-Fi 掐断 TCP，且帮助手机快速发现 PC 离线
+    let ping_tx = out_tx.clone();
+    let ping_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(20));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if ping_tx
+                .send(OutboundTcpPacket::Control(ControlMessage::Ping { ts_ms }))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
     // 读与解密循环（支持加密控制消息 + 加密文件块落盘）
     let mut incoming_files: HashMap<String, IncomingFile> = HashMap::new();
     let download_dir = shared.lock().unwrap().download_dir.clone();
@@ -394,6 +414,7 @@ async fn handle_tcp_client(
         }
     }
 
+    ping_task.abort();
     write_task.abort();
     let mut ts = tcp_state.lock().await;
     if ts.peer_addr.as_deref() == Some(peer_str.as_str()) {
