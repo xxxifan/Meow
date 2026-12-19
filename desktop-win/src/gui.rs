@@ -130,7 +130,6 @@ pub struct CrossSyncApp {
     chat_input: String,
     notif_search: String,
     notif_filter: NotifFilter,
-    show_notifs_in_timeline: bool,
     expanded_timeline_notifs: HashSet<String>,
     show_clipboard_history: bool,
     notif_enabled: bool,
@@ -180,7 +179,6 @@ impl CrossSyncApp {
             chat_input: String::new(),
             notif_search: String::new(),
             notif_filter: NotifFilter::All,
-            show_notifs_in_timeline: true,
             expanded_timeline_notifs: HashSet::new(),
             show_clipboard_history: false,
             notif_enabled,
@@ -1002,7 +1000,7 @@ impl CrossSyncApp {
                             );
                         });
                         ui.add_space(4.0);
-                        let normalized = clip.text.replace('\r', "").replace('\n', " ↵ ");
+                        let normalized = clip.text.replace('\r', "").replace('\n', " ");
                         let preview: String = normalized.chars().take(96).collect();
                         let suffix = if normalized.chars().count() > 96 {
                             "…"
@@ -1529,53 +1527,146 @@ impl CrossSyncApp {
     fn render_messages(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let download_dir = self.shared.lock().unwrap().download_dir.clone();
 
-        // 顶部简洁头栏
-        ui.horizontal(|ui| {
-            ui.heading(
-                egui::RichText::new("消息与文件")
-                    .size(18.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
-            ui.add_space(10.0);
-
-            let filter_label = if self.show_notifs_in_timeline {
-                "✓ 时间线含通知概览"
-            } else {
-                "仅显示消息与文件"
-            };
-            let filter_btn = egui::Button::new(
-                egui::RichText::new(filter_label)
-                    .size(11.5)
-                    .color(if self.show_notifs_in_timeline {
-                        p.accent
-                    } else {
-                        p.text_muted
-                    })
-                    .strong(),
-            )
-            .fill(if self.show_notifs_in_timeline {
-                p.accent_soft
-            } else {
-                p.bg_card
-            })
-            .rounding(egui::Rounding::same(99.0));
-            if ui.add(filter_btn).clicked() {
-                self.show_notifs_in_timeline = !self.show_notifs_in_timeline;
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("打开接收文件夹").clicked() {
-                    let _ = std::process::Command::new("explorer")
-                        .arg(&download_dir)
-                        .spawn();
-                }
+        // 1. 顶部固定标题栏（去掉多余切换按钮，简洁干净）
+        egui::TopBottomPanel::top("messages_header_panel")
+            .frame(egui::Frame::none().inner_margin(egui::Margin {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 10.0,
+            }))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(
+                        egui::RichText::new("消息与文件")
+                            .size(18.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("打开接收文件夹").clicked() {
+                            let _ = std::process::Command::new("explorer")
+                                .arg(&download_dir)
+                                .spawn();
+                        }
+                    });
+                });
             });
-        });
 
-        ui.add_space(10.0);
+        // 2. 底部沉底现代聊天 / AI Agent 风格 Composer 输入区（永远钉死在窗口底部）
+        let mut trigger_send = false;
+        egui::TopBottomPanel::bottom("messages_composer_panel")
+            .frame(egui::Frame::none().inner_margin(egui::Margin {
+                left: 0.0,
+                right: 0.0,
+                top: 10.0,
+                bottom: 0.0,
+            }))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| {
+                egui::Frame::none()
+                    .fill(p.bg_card)
+                    .stroke(egui::Stroke::new(1.2_f32, p.border))
+                    .rounding(egui::Rounding::same(14.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
 
-        // 统一时间线：合并聊天消息、文件记录与通知概览卡片（按 seq_id 升序）
+                        let enter_no_shift = ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                        });
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("composer_input_scroll")
+                            .max_height(88.0)
+                            .show(ui, |ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(&mut self.chat_input)
+                                        .hint_text("输入消息发往手机…（Enter 发送，Shift+Enter 换行，或直接拖入文件）")
+                                        .frame(false)
+                                        .desired_rows(3)
+                                        .desired_width(ui.available_width()),
+                                );
+                                if resp.has_focus() && enter_no_shift {
+                                    if self.chat_input.ends_with('\n') {
+                                        self.chat_input.pop();
+                                    }
+                                    if !self.chat_input.trim().is_empty() {
+                                        trigger_send = true;
+                                    }
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let file_btn = egui::Button::new(
+                                egui::RichText::new("+ 发送文件")
+                                    .size(12.0)
+                                    .color(p.text_primary),
+                            )
+                            .fill(p.bg_card_subtle)
+                            .rounding(egui::Rounding::same(8.0));
+                            if ui.add_sized([92.0, 30.0], file_btn).clicked() {
+                                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                    let fname = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("文件")
+                                        .to_string();
+                                    let _ = self.cmd_tx.send(UiCommand::SendFile(path));
+                                    self.show_toast(format!("正在加密发送: {}", fname));
+                                }
+                            }
+
+                            let clip_btn = egui::Button::new(
+                                egui::RichText::new("推送剪贴板")
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                            )
+                            .fill(p.bg_card_subtle)
+                            .rounding(egui::Rounding::same(8.0));
+                            if ui.add_sized([92.0, 30.0], clip_btn).clicked() {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    if let Ok(txt) = cb.get_text() {
+                                        if !txt.is_empty() {
+                                            let _ = self.cmd_tx.send(UiCommand::PushClipboard(txt));
+                                            self.show_toast("已发送电脑剪贴板到手机");
+                                        } else {
+                                            self.show_toast("电脑剪贴板为空");
+                                        }
+                                    }
+                                }
+                            }
+
+                            ui.label(
+                                egui::RichText::new("支持拖拽图片/文档至窗口")
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                            );
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let can_send = !self.chat_input.trim().is_empty();
+                                    let send_btn = egui::Button::new(
+                                        egui::RichText::new("发送")
+                                            .size(13.0)
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(if can_send { p.accent } else { p.border })
+                                    .rounding(egui::Rounding::same(10.0));
+                                    if ui.add_sized([82.0, 32.0], send_btn).clicked() && can_send {
+                                        trigger_send = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+
+        // 3. 中间自适应撑满的统一时间线区域（100% 占满剩余全部高度与宽度）
         #[derive(Clone)]
         enum TimelineEntry {
             Chat(crate::app_state::ChatItem),
@@ -1594,9 +1685,7 @@ impl CrossSyncApp {
             let g = self.shared.lock().unwrap();
             let mut items: Vec<TimelineEntry> =
                 g.chats.iter().cloned().map(TimelineEntry::Chat).collect();
-            if self.show_notifs_in_timeline {
-                items.extend(g.notifications.iter().cloned().map(TimelineEntry::Notif));
-            }
+            items.extend(g.notifications.iter().cloned().map(TimelineEntry::Notif));
             items.sort_by_key(|e| e.seq());
             items
         };
@@ -1607,24 +1696,23 @@ impl CrossSyncApp {
         let mut delete_keys: Vec<String> = Vec::new();
         let mut draft_updates: Vec<(String, String)> = Vec::new();
 
-        // 底部现代 Composer 预留高度（约 126px），上方全部给消息流
-        let composer_reserve = 128.0;
-        let avail_h = (ui.available_height() - composer_reserve).max(160.0);
-
-        egui::Frame::none()
-            .fill(p.bg_card_subtle)
-            .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .rounding(egui::Rounding::same(14.0))
-            .inner_margin(egui::Margin::same(14.0))
-            .show(ui, |ui| {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(p.bg_card_subtle)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .rounding(egui::Rounding::same(14.0))
+                    .inner_margin(egui::Margin::same(14.0)),
+            )
+            .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("unified_timeline_scroll")
-                    .max_height(avail_h)
-                    .min_scrolled_height(avail_h)
+                    .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if timeline.is_empty() {
-                            ui.add_space(80.0);
+                            let h = ui.available_height();
+                            ui.add_space((h * 0.36).max(40.0));
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new("开始跨端对话与文件互传")
@@ -1635,7 +1723,7 @@ impl CrossSyncApp {
                                 ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "在下方输入消息、点击「+ 文件」或直接拖入文件；手机通知也会以可展开概览形式出现在这里",
+                                        "在下方输入消息、点击「+ 发送文件」或直接拖入文件；手机通知也会以可展开概览形式出现在这里",
                                     )
                                     .size(12.0)
                                     .color(p.text_muted),
@@ -1697,10 +1785,13 @@ impl CrossSyncApp {
                                                             .color(meta_color),
                                                         );
                                                     });
-                                                    ui.label(
-                                                        egui::RichText::new(&c.text)
-                                                            .size(13.5)
-                                                            .color(txt_color),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&c.text)
+                                                                .size(13.5)
+                                                                .color(txt_color),
+                                                        )
+                                                        .wrap(),
                                                     );
                                                 });
                                             });
@@ -1736,7 +1827,7 @@ impl CrossSyncApp {
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
 
-                                            // 第 1 行：头像 + 应用名 + 状态 | 时间 + 展开/收起（永不挤压溢出）
+                                            // 第 1 行：头像 + 应用名 + 状态 | 时间 + 展开/收起
                                             let header_resp = ui
                                                 .horizontal(|ui| {
                                                     let (av_rect, _) = ui.allocate_exact_size(
@@ -1805,16 +1896,16 @@ impl CrossSyncApp {
                                                         ),
                                                         |ui| {
                                                             let arrow = if expanded {
-                                                                "收起 ▲"
+                                                                "收起"
                                                             } else {
-                                                                "展开 ▼"
+                                                                "展开"
                                                             };
                                                             if ui
                                                                 .add(
                                                                     egui::Button::new(
                                                                         egui::RichText::new(arrow)
                                                                             .size(10.5)
-                                                                            .color(p.text_muted),
+                                                                            .color(p.accent),
                                                                     )
                                                                     .fill(egui::Color32::TRANSPARENT)
                                                                     .stroke(egui::Stroke::NONE),
@@ -1841,7 +1932,7 @@ impl CrossSyncApp {
                                                 })
                                                 .response;
 
-                                            // 第 2 行：紧凑单行概览预览（未展开时显示，点击也可展开）
+                                            // 第 2 行：紧凑概览预览（未展开时显示，点击也可展开）
                                             if !expanded {
                                                 ui.add_space(3.0);
                                                 let summary_raw = if n.title.is_empty() {
@@ -2041,107 +2132,6 @@ impl CrossSyncApp {
             }
             let _ = self.cmd_tx.send(act);
         }
-
-        ui.add_space(10.0);
-
-        // 底部现代聊天 / AI Agent 风格 Composer 输入区（多行大输入框 + 底部工具栏）
-        let mut trigger_send = false;
-        egui::Frame::none()
-            .fill(p.bg_card)
-            .stroke(egui::Stroke::new(1.2_f32, p.border))
-            .rounding(egui::Rounding::same(14.0))
-            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-            .show(ui, |ui| {
-                // 检查 Enter 发送（无 Shift 时），Shift+Enter 保留换行
-                let enter_no_shift = ui.input(|i| {
-                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                });
-
-                egui::ScrollArea::vertical()
-                    .id_salt("composer_input_scroll")
-                    .max_height(64.0)
-                    .show(ui, |ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut self.chat_input)
-                                .hint_text("输入消息发往手机…（Enter 发送，Shift+Enter 换行，或直接拖入文件）")
-                                .frame(false)
-                                .desired_rows(2)
-                                .desired_width(ui.available_width()),
-                        );
-                        if resp.has_focus() && enter_no_shift {
-                            // 去掉刚才按下 Enter 自动追加的尾随换行并触发发送
-                            if self.chat_input.ends_with('\n') {
-                                self.chat_input.pop();
-                            }
-                            if !self.chat_input.trim().is_empty() {
-                                trigger_send = true;
-                            }
-                        }
-                    });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let file_btn = egui::Button::new(
-                        egui::RichText::new("+ 发送文件")
-                            .size(12.0)
-                            .color(p.text_primary),
-                    )
-                    .fill(p.bg_card_subtle)
-                    .rounding(egui::Rounding::same(8.0));
-                    if ui.add_sized([92.0, 30.0], file_btn).clicked() {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            let fname = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("文件")
-                                .to_string();
-                            let _ = self.cmd_tx.send(UiCommand::SendFile(path));
-                            self.show_toast(format!("正在加密发送: {}", fname));
-                        }
-                    }
-
-                    let clip_btn = egui::Button::new(
-                        egui::RichText::new("推送剪贴板")
-                            .size(12.0)
-                            .color(p.text_muted),
-                    )
-                    .fill(p.bg_card_subtle)
-                    .rounding(egui::Rounding::same(8.0));
-                    if ui.add_sized([92.0, 30.0], clip_btn).clicked() {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            if let Ok(txt) = cb.get_text() {
-                                if !txt.is_empty() {
-                                    let _ = self.cmd_tx.send(UiCommand::PushClipboard(txt));
-                                    self.show_toast("已发送电脑剪贴板到手机");
-                                } else {
-                                    self.show_toast("电脑剪贴板为空");
-                                }
-                            }
-                        }
-                    }
-
-                    ui.label(
-                        egui::RichText::new("支持拖拽图片/文档至窗口")
-                            .size(11.0)
-                            .color(p.text_muted),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_send = !self.chat_input.trim().is_empty();
-                        let send_btn = egui::Button::new(
-                            egui::RichText::new("发送")
-                                .size(13.0)
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(if can_send { p.accent } else { p.border })
-                        .rounding(egui::Rounding::same(10.0));
-                        if ui.add_sized([82.0, 32.0], send_btn).clicked() && can_send {
-                            trigger_send = true;
-                        }
-                    });
-                });
-            });
 
         if trigger_send && !self.chat_input.trim().is_empty() {
             let txt = self.chat_input.trim().to_string();
