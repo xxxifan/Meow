@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app_state;
 mod ble;
 mod capabilities;
@@ -592,6 +594,16 @@ fn spawn_backend_engine(
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let self_test = args.iter().any(|a| a == "--self-test");
+
+    // 正式版为纯 GUI 子系统（双击无黑框）；若以命令行 --self-test 启动则自动附加回父终端以便输出自测日志
+    if self_test {
+        #[cfg(not(debug_assertions))]
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
 
     // 单实例保护：若已有实例正在运行（含隐藏在托盘），直接唤起原窗口并退出，杜绝重复开窗抢端口
     let single_instance_sock = if !self_test {
