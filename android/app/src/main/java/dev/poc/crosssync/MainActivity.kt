@@ -49,7 +49,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnClipAuto: MaterialButton
     private lateinit var tvSyncSummary: TextView
 
-    private lateinit var btnToggleTimelineNotifs: MaterialButton
     private lateinit var scrollChat: ScrollView
     private lateinit var chatListContainer: LinearLayout
     private lateinit var etChatInput: EditText
@@ -61,7 +60,6 @@ class MainActivity : AppCompatActivity() {
     private var suppressClipSwitchEvent = false
     private var suppressIgnoreSysEvent = false
     private var lastRenderedTimelineVersion = -1L
-    private var showNotifsInTimeline = true
     private val expandedNotifKeys = mutableSetOf<String>()
     private var testNotifSeq = 0
     private var isForegroundResumed = false
@@ -122,7 +120,6 @@ class MainActivity : AppCompatActivity() {
         btnClipAuto = findViewById(R.id.btnClipAuto)
         tvSyncSummary = findViewById(R.id.tvSyncSummary)
 
-        btnToggleTimelineNotifs = findViewById(R.id.btnToggleTimelineNotifs)
         scrollChat = findViewById(R.id.scrollChat)
         chatListContainer = findViewById(R.id.chatListContainer)
         etChatInput = findViewById(R.id.etChatInput)
@@ -229,12 +226,7 @@ class MainActivity : AppCompatActivity() {
             filePicker.launch(arrayOf("*/*"))
         }
 
-        // 消息与文件页：通知概览过滤、快捷剪贴板发送、文件与消息发送
-        btnToggleTimelineNotifs.setOnClickListener {
-            showNotifsInTimeline = !showNotifsInTimeline
-            btnToggleTimelineNotifs.text = if (showNotifsInTimeline) "✓ 含通知概览" else "仅消息与文件"
-            renderTimeline(force = true)
-        }
+        // 消息与文件页：快捷剪贴板发送、文件与消息发送
         findViewById<View>(R.id.btnSendClipQuick).setOnClickListener {
             if (!PocState.lifecycleState.startsWith("ACTIVE")) {
                 Toast.makeText(this, "请先连接电脑", Toast.LENGTH_SHORT).show()
@@ -609,7 +601,7 @@ class MainActivity : AppCompatActivity() {
         lastRenderedTimelineVersion = ver
         chatListContainer.removeAllViews()
 
-        val list = PocState.getTimeline(includeNotifications = showNotifsInTimeline)
+        val list = PocState.getTimeline(includeNotifications = true)
         if (list.isEmpty()) {
             val empty = TextView(this).apply {
                 text = "暂无互传消息与通知记录\n在下方输入多行内容或点「+ 文件」发往电脑\n手机通知也会以可展开概览出现在这里"
@@ -681,13 +673,16 @@ class MainActivity : AppCompatActivity() {
                         background = GradientDrawable().apply {
                             cornerRadius = 14 * density
                             setColor(
-                                if (n.isDismissed) Color.parseColor("#1A202C")
-                                else Color.parseColor("#1E293B")
+                                when {
+                                    n.isDismissed -> Color.parseColor("#F1F5F9")
+                                    !n.isRead -> Color.parseColor("#EFF6FF")
+                                    else -> Color.parseColor("#F8FAFC")
+                                }
                             )
                             setStroke(
                                 dp(1),
-                                if (!n.isRead) Color.parseColor("#3B82F6")
-                                else Color.parseColor("#334155")
+                                if (!n.isRead) Color.parseColor("#60A5FA")
+                                else Color.parseColor("#E2E8F0")
                             )
                         }
                         layoutParams = LinearLayout.LayoutParams(
@@ -727,7 +722,7 @@ class MainActivity : AppCompatActivity() {
                         val unreadDot = View(this).apply {
                             background = GradientDrawable().apply {
                                 shape = GradientDrawable.OVAL
-                                setColor(Color.parseColor("#3B82F6"))
+                                setColor(Color.parseColor("#2563EB"))
                             }
                             layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
                                 marginEnd = dp(6)
@@ -745,17 +740,17 @@ class MainActivity : AppCompatActivity() {
                         text = "通知 · ${n.appName}$statusTag"
                         textSize = 11.5f
                         setTextColor(
-                            if (n.isDismissed) Color.parseColor("#94A3B8")
-                            else Color.parseColor("#60A5FA")
+                            if (n.isDismissed) Color.parseColor("#64748B")
+                            else Color.parseColor("#2563EB")
                         )
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     }
                     topRow.addView(headerText)
 
                     val rightMeta = TextView(this).apply {
-                        text = "${n.time} ${if (expanded) "▲" else "▼"}"
+                        text = "${n.time} ${if (expanded) "收起" else "展开"}"
                         textSize = 10.5f
-                        setTextColor(Color.parseColor("#94A3B8"))
+                        setTextColor(Color.parseColor("#64748B"))
                     }
                     topRow.addView(rightMeta)
                     card.addView(topRow)
@@ -772,8 +767,8 @@ class MainActivity : AppCompatActivity() {
                             textSize = 12.5f
                             maxLines = 1
                             setTextColor(
-                                if (n.isDismissed) Color.parseColor("#94A3B8")
-                                else Color.parseColor("#E2E8F0")
+                                if (n.isDismissed) Color.parseColor("#64748B")
+                                else Color.parseColor("#1E293B")
                             )
                             setPadding(0, dp(4), 0, 0)
                         }
@@ -784,7 +779,10 @@ class MainActivity : AppCompatActivity() {
                                 text = n.title
                                 textSize = 13.5f
                                 setTypeface(null, android.graphics.Typeface.BOLD)
-                                setTextColor(Color.WHITE)
+                                setTextColor(
+                                    if (n.isDismissed) Color.parseColor("#475569")
+                                    else Color.parseColor("#0F172A")
+                                )
                                 setPadding(0, dp(6), 0, 0)
                             })
                         }
@@ -792,12 +790,15 @@ class MainActivity : AppCompatActivity() {
                             card.addView(TextView(this).apply {
                                 text = n.text
                                 textSize = 13f
-                                setTextColor(Color.parseColor("#E2E8F0"))
+                                setTextColor(
+                                    if (n.isDismissed) Color.parseColor("#64748B")
+                                    else Color.parseColor("#334155")
+                                )
                                 setPadding(0, dp(4), 0, 0)
                             })
                         }
 
-                        // 展开后的三操作按钮：已读 / 清除(同步) / 删除记录
+                        // 展开后的三操作按钮（浅色胶囊样式）：已读 / 清理 / 删除记录
                         val btnRow = LinearLayout(this).apply {
                             orientation = LinearLayout.HORIZONTAL
                             setPadding(0, dp(8), 0, 0)
@@ -821,17 +822,17 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         if (!n.isRead) {
-                            btnRow.addView(makeChip("已读", Color.parseColor("#93C5FD"), Color.parseColor("#1E3A8A")) {
+                            btnRow.addView(makeChip("已读", Color.parseColor("#1D4ED8"), Color.parseColor("#DBEAFE")) {
                                 PocState.markNotificationRead(n.notifKey)
                             })
                         }
                         if (!n.isDismissed && n.canDismiss) {
-                            btnRow.addView(makeChip("清理", Color.WHITE, Color.parseColor("#334155")) {
+                            btnRow.addView(makeChip("清理", Color.parseColor("#1E293B"), Color.parseColor("#E2E8F0")) {
                                 CrossSyncNotificationListenerService.dismissNotification(n.notifKey)
                                 Toast.makeText(this, "已清理手机通知并设为已读（记录已保留）", Toast.LENGTH_SHORT).show()
                             })
                         }
-                        btnRow.addView(makeChip("删除记录", Color.parseColor("#FCA5A5"), Color.parseColor("#451A1A")) {
+                        btnRow.addView(makeChip("删除记录", Color.parseColor("#DC2626"), Color.parseColor("#FEE2E2")) {
                             expandedNotifKeys.remove(n.notifKey)
                             PocState.deleteNotification(n.notifKey)
                         })

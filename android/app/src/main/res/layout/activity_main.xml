@@ -411,33 +411,6 @@
             android:paddingBottom="10dp"
             android:visibility="gone">
 
-            <!-- 顶部轻量过滤栏 -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingBottom="6dp">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:alpha="0.7"
-                    android:text="点击通知概览可展开详情与操作"
-                    android:textSize="12sp" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnToggleTimelineNotifs"
-                    style="@style/Widget.Material3.Button.TonalButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:insetTop="0dp"
-                    android:insetBottom="0dp"
-                    android:text="✓ 含通知概览"
-                    android:textSize="11.5sp" />
-            </LinearLayout>
-
             <ScrollView
                 android:id="@+id/scrollChat"
                 android:layout_width="match_parent"
