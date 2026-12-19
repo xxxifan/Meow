@@ -796,11 +796,16 @@ fn main() -> Result<()> {
         shared.lock().unwrap().config.manual_scale,
     );
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([init_w, init_h])
+        .with_min_inner_size([920.0, 600.0])
+        .with_title("Meow");
+    if let Some(icon_data) = tray::load_brand_icon_data() {
+        viewport = viewport.with_icon(Arc::new(icon_data));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([init_w, init_h])
-            .with_min_inner_size([920.0, 600.0])
-            .with_title("Meow"),
+        viewport,
         ..Default::default()
     };
 

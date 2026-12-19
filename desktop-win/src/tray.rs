@@ -120,38 +120,32 @@ pub struct TrayController {
     _tray: TrayIcon,
 }
 
+pub const BRAND_ICON_PNG: &[u8] = include_bytes!("../assets/meow-icon.png");
+
+/// 加载内嵌的 Meow 品牌默认图标（供主窗口、任务栏、系统托盘与顶部品牌标识复用）
+pub fn load_brand_icon_data() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(BRAND_ICON_PNG).ok()
+}
+
 fn generate_brand_icon() -> Result<Icon> {
-    // 32x32 矢量绘制圆角靛蓝底 + 白色双链节点图标，零外部 .ico 文件依赖
+    if let Some(icon_data) = load_brand_icon_data() {
+        return Ok(Icon::from_rgba(
+            icon_data.rgba,
+            icon_data.width,
+            icon_data.height,
+        )?);
+    }
+    // 兜底：32x32 蓝色圆角底
     let w = 32usize;
     let h = 32usize;
     let mut rgba = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
             let idx = (y * w + x) * 4;
-            let dx = (x as f32 - 15.5).abs();
-            let dy = (y as f32 - 15.5).abs();
-            let in_box = if dx > 10.5 && dy > 10.5 {
-                (dx - 10.5).hypot(dy - 10.5) <= 5.0
-            } else {
-                dx <= 15.5 && dy <= 15.5
-            };
-            if !in_box {
-                continue;
-            }
-            let d1 = ((x as f32 - 12.5).powi(2) + (y as f32 - 16.0).powi(2)).sqrt();
-            let d2 = ((x as f32 - 19.5).powi(2) + (y as f32 - 16.0).powi(2)).sqrt();
-            let is_ring = (d1 >= 4.2 && d1 <= 6.4) || (d2 >= 4.2 && d2 <= 6.4);
-            if is_ring {
-                rgba[idx] = 255;
-                rgba[idx + 1] = 255;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = 56;
-                rgba[idx + 1] = 122;
-                rgba[idx + 2] = 246;
-                rgba[idx + 3] = 255;
-            }
+            rgba[idx] = 59;
+            rgba[idx + 1] = 130;
+            rgba[idx + 2] = 246;
+            rgba[idx + 3] = 255;
         }
     }
     Ok(Icon::from_rgba(rgba, w as u32, h as u32)?)

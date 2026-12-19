@@ -274,7 +274,7 @@ class SyncSessionService : Service() {
 
     private fun buildSessionNotification(text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_SESSION)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_meow)
             .setContentTitle("Meow E2EE 互联")
             .setContentText(text)
             .setOngoing(true)
@@ -1218,7 +1218,7 @@ class SyncSessionService : Service() {
     private fun showIncomingMessageNotification(sender: String, text: String) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val n = NotificationCompat.Builder(this, CHANNEL_MSG)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(R.drawable.ic_stat_meow)
             .setContentTitle(sender)
             .setContentText(text)
             .setAutoCancel(true)

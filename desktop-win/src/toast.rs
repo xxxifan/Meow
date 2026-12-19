@@ -12,33 +12,31 @@ use windows::UI::Notifications::{
     ToastActivatedEventArgs, ToastNotification, ToastNotificationManager, ToastNotificationPriority,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
     REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
-use windows::Win32::UI::Shell::{IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, IShellLinkW, SHChangeNotify, SHGetKnownFolderPath,
+    SetCurrentProcessExplicitAppUserModelID, ShellLink, KF_FLAG_DEFAULT, SHCNE_CREATE,
+    SHCNE_DELETE, SHCNE_UPDATEITEM, SHCNF_PATHW,
+};
 
 const APP_AUMID: &str = "Meow.Desktop";
 
-/// 创建/更新开始菜单快捷方式并写入 System.AppUserModel.ID，这是 Windows 10/11 非打包 Win32 程序弹出原生 Toast 并进入通知中心的硬性要求
+/// 在指定路径创建/更新指向当前可执行文件的 Windows 快捷方式（含默认图标与 AUMID）
 /// 必须在独立子线程中初始化/反初始化 COM，绝不污染主 GUI 线程的 STA / OleInitialize 状态
-fn ensure_start_menu_shortcut() -> Result<()> {
-    let appdata = std::env::var("APPDATA")?;
+fn create_windows_shortcut(lnk_path: PathBuf) -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let exe_dir = exe_path
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-
-    let lnk_path = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Meow.lnk");
+    let existed = lnk_path.exists();
 
     std::thread::spawn(move || -> Result<()> {
         unsafe {
@@ -54,6 +52,7 @@ fn ensure_start_menu_shortcut() -> Result<()> {
                 shell_link.SetPath(PCWSTR(exe_h.as_ptr()))?;
                 shell_link.SetWorkingDirectory(PCWSTR(dir_h.as_ptr()))?;
                 shell_link.SetDescription(PCWSTR(desc_h.as_ptr()))?;
+                shell_link.SetIconLocation(PCWSTR(exe_h.as_ptr()), 0)?;
 
                 // 写入 PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid=5
                 let prop_store: IPropertyStore = shell_link.cast()?;
@@ -65,9 +64,20 @@ fn ensure_start_menu_shortcut() -> Result<()> {
                 prop_store.SetValue(&pkey_aumid, &prop_val)?;
                 prop_store.Commit()?;
 
+                if let Some(parent) = lnk_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+
                 let persist_file: IPersistFile = shell_link.cast()?;
                 let lnk_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
                 persist_file.Save(PCWSTR(lnk_h.as_ptr()), true)?;
+
+                let event = if existed {
+                    SHCNE_UPDATEITEM
+                } else {
+                    SHCNE_CREATE
+                };
+                SHChangeNotify(event, SHCNF_PATHW, Some(lnk_h.as_ptr() as *const _), None);
                 Ok(())
             })();
             if need_uninit {
@@ -78,6 +88,66 @@ fn ensure_start_menu_shortcut() -> Result<()> {
     })
     .join()
     .map_err(|_| anyhow::anyhow!("shortcut thread panicked"))?
+}
+
+/// 获取当前用户真实的 Windows 桌面目录（兼容 OneDrive 重定向与自定义桌面位置）
+pub fn desktop_shortcut_path() -> Result<PathBuf> {
+    let desktop_dir = unsafe {
+        match SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) {
+            Ok(pwstr) => {
+                let s = pwstr.to_string();
+                CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+                s.ok().map(PathBuf::from)
+            }
+            Err(_) => None,
+        }
+    };
+    let dir = match desktop_dir {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => PathBuf::from(std::env::var("USERPROFILE")?).join("Desktop"),
+    };
+    Ok(dir.join("Meow.lnk"))
+}
+
+pub fn is_desktop_shortcut_present() -> bool {
+    desktop_shortcut_path()
+        .map(|p| p.exists())
+        .unwrap_or(false)
+}
+
+pub fn create_desktop_shortcut() -> Result<PathBuf> {
+    let lnk_path = desktop_shortcut_path()?;
+    create_windows_shortcut(lnk_path.clone())?;
+    Ok(lnk_path)
+}
+
+pub fn remove_desktop_shortcut() -> Result<()> {
+    let lnk_path = desktop_shortcut_path()?;
+    if lnk_path.exists() {
+        std::fs::remove_file(&lnk_path)?;
+        let lnk_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
+        unsafe {
+            SHChangeNotify(
+                SHCNE_DELETE,
+                SHCNF_PATHW,
+                Some(lnk_h.as_ptr() as *const _),
+                None,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 创建/更新开始菜单快捷方式并写入 System.AppUserModel.ID，这是 Windows 10/11 非打包 Win32 程序弹出原生 Toast 并进入通知中心的硬性要求
+fn ensure_start_menu_shortcut() -> Result<()> {
+    let appdata = std::env::var("APPDATA")?;
+    let lnk_path = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Meow.lnk");
+    create_windows_shortcut(lnk_path)
 }
 
 /// 注册当前用户级 AUMID + 开始菜单快捷方式（无需管理员权限），确保 Windows 11 原生弹窗与右下角通知中心 100% 可用

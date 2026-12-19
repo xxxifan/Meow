@@ -35,7 +35,9 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
         android:label="Meow"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Meow">
 
@@ -74,6 +76,7 @@
         <service
             android:name=".SyncTileService"
             android:exported="true"
+            android:icon="@drawable/ic_stat_meow"
             android:label="Meow 互联"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>

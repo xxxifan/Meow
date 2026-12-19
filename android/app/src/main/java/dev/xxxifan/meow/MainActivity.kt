@@ -425,7 +425,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val notif = androidx.core.app.NotificationCompat.Builder(this, TestNotificationReplyReceiver.CHANNEL_TEST_NOTIF)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_meow)
             .setContentTitle("Meow 测试通知 #$testNotifSeq")
             .setContentText("[$timeStr] 验证 Windows 弹窗提醒、未读状态、远程回复与同步清除功能")
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)

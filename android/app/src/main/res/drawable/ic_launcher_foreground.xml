@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft drop shadow -->
+    <group android:translateY="1.8">
+        <path
+            android:fillColor="#260F2D78"
+            android:pathData="M54,38 C59,38 63,38.8 66,39.8 C69.5,34 72.5,29 75.2,29.5 C78.2,30.1 79.5,37.5 79.8,46.5 C82.6,51.8 83,59.5 79.2,66.5 C74.8,74.5 65.2,78.5 54,78.5 C42.8,78.5 33.2,74.5 28.8,66.5 C25,59.5 25.4,51.8 28.2,46.5 C28.5,37.5 29.8,30.1 32.8,29.5 C35.5,29 38.5,34 42,39.8 C45,38.8 49,38 54,38 Z" />
+    </group>
+
+    <!-- Cat head silhouette -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,38 C59,38 63,38.8 66,39.8 C69.5,34 72.5,29 75.2,29.5 C78.2,30.1 79.5,37.5 79.8,46.5 C82.6,51.8 83,59.5 79.2,66.5 C74.8,74.5 65.2,78.5 54,78.5 C42.8,78.5 33.2,74.5 28.8,66.5 C25,59.5 25.4,51.8 28.2,46.5 C28.5,37.5 29.8,30.1 32.8,29.5 C35.5,29 38.5,34 42,39.8 C45,38.8 49,38 54,38 Z" />
+
+    <!-- Inner ears -->
+    <path
+        android:fillColor="#FFBFDBFE"
+        android:pathData="M33.2,34.8 C34.4,34.3 36.8,37 39,41.2 C36,42.6 33.5,44.2 31.8,45.6 C31.5,40.5 32,35.3 33.2,34.8 Z" />
+    <path
+        android:fillColor="#FFBFDBFE"
+        android:pathData="M74.8,34.8 C73.6,34.3 71.2,37 69,41.2 C72,42.6 74.5,44.2 76.2,45.6 C76.5,40.5 76,35.3 74.8,34.8 Z" />
+
+    <!-- Left eye -->
+    <path
+        android:fillColor="#FF1D4ED8"
+        android:pathData="M43.5,49.9 C45.65,49.9 47.4,51.65 47.4,53.8 L47.4,56.6 C47.4,58.75 45.65,60.5 43.5,60.5 C41.35,60.5 39.6,58.75 39.6,56.6 L39.6,53.8 C39.6,51.65 41.35,49.9 43.5,49.9 Z" />
+    <path
+        android:fillColor="#EBFFFFFF"
+        android:pathData="M42.4,52.15 a1.25,1.25 0 1,0 0,2.5 a1.25,1.25 0 1,0 0,-2.5 Z" />
+
+    <!-- Right eye -->
+    <path
+        android:fillColor="#FF1D4ED8"
+        android:pathData="M64.5,49.9 C66.65,49.9 68.4,51.65 68.4,53.8 L68.4,56.6 C68.4,58.75 66.65,60.5 64.5,60.5 C62.35,60.5 60.6,58.75 60.6,56.6 L60.6,53.8 C60.6,51.65 62.35,49.9 64.5,49.9 Z" />
+    <path
+        android:fillColor="#EBFFFFFF"
+        android:pathData="M63.4,52.15 a1.25,1.25 0 1,0 0,2.5 a1.25,1.25 0 1,0 0,-2.5 Z" />
+
+    <!-- Nose -->
+    <path
+        android:fillColor="#FF0EA5E9"
+        android:pathData="M51.2,61.2 C52.8,60.6 55.2,60.6 56.8,61.2 C57.7,61.6 57.4,62.8 55,64.8 C54.4,65.3 53.6,65.3 53,64.8 C50.6,62.8 50.3,61.6 51.2,61.2 Z" />
+
+    <!-- Friendly smile -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M47.8,66.8 Q50.8,70.2 54,66.6 Q57.2,70.2 60.2,66.8"
+        android:strokeWidth="2.1"
+        android:strokeColor="#FF1D4ED8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

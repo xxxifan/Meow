@@ -27,7 +27,7 @@ class TestNotificationReplyReceiver : BroadcastReceiver() {
         // 更新手机侧原通知（不重复触发转发）以直观反馈回复已送达手机
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val updated = NotificationCompat.Builder(context, CHANNEL_TEST_NOTIF)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_meow)
             .setContentTitle("Meow 测试通知（已回复）")
             .setContentText("已收到桌面回复：$replyText")
             .setAutoCancel(true)

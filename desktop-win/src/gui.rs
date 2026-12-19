@@ -143,6 +143,8 @@ pub struct MeowApp {
     last_native_dpi: f32,
     last_window_title_unread: usize,
     last_active_transport: String,
+    brand_logo_tex: Option<egui::TextureHandle>,
+    desktop_shortcut_exists: bool,
 }
 
 impl MeowApp {
@@ -172,6 +174,19 @@ impl MeowApp {
             .native_pixels_per_point()
             .unwrap_or_else(query_windows_system_scale);
 
+        let brand_logo_tex = crate::tray::load_brand_icon_data().map(|icon| {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            cc.egui_ctx.load_texture(
+                "meow_brand_logo",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let desktop_shortcut_exists = crate::toast::is_desktop_shortcut_present();
+
         Self {
             shared,
             cmd_tx,
@@ -193,6 +208,8 @@ impl MeowApp {
             last_native_dpi: native_dpi,
             last_window_title_unread: 0,
             last_active_transport: "NONE".to_string(),
+            brand_logo_tex,
+            desktop_shortcut_exists,
         }
     }
 
@@ -533,17 +550,24 @@ impl eframe::App for MeowApp {
                 };
 
                 ui.horizontal(|ui| {
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(logo_rect, egui::Rounding::same(8.0), p.accent);
-                    ui.painter().text(
-                        logo_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "MW",
-                        egui::FontId::proportional(13.5),
-                        egui::Color32::WHITE,
-                    );
+                    if let Some(tex) = &self.brand_logo_tex {
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(egui::vec2(32.0, 32.0)),
+                        );
+                    } else {
+                        let (logo_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(logo_rect, egui::Rounding::same(8.0), p.accent);
+                        ui.painter().text(
+                            logo_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "MW",
+                            egui::FontId::proportional(13.5),
+                            egui::Color32::WHITE,
+                        );
+                    }
 
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -843,6 +867,7 @@ impl MeowApp {
         }
         if nav_item(ui, self.active_page == NavPage::Settings, "偏好设置", None).clicked() {
             self.active_page = NavPage::Settings;
+            self.desktop_shortcut_exists = crate::toast::is_desktop_shortcut_present();
         }
 
         ui.add_space(14.0);
@@ -2379,6 +2404,68 @@ impl MeowApp {
                         });
                     }
                 }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("桌面快捷方式");
+                        let desc = if self.desktop_shortcut_exists {
+                            "已在桌面创建 Meow 快捷方式（移动程序位置后可点击更新）"
+                        } else {
+                            "在 Windows 桌面创建 Meow 快捷方式，方便随时一键启动"
+                        };
+                        ui.label(egui::RichText::new(desc).size(11.0).color(p.text_muted));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.desktop_shortcut_exists {
+                            let rm_btn = egui::Button::new(
+                                egui::RichText::new("移除").color(p.danger),
+                            )
+                            .fill(p.bg_card_subtle)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border));
+                            if ui.add(rm_btn).clicked() {
+                                match crate::toast::remove_desktop_shortcut() {
+                                    Ok(()) => {
+                                        self.desktop_shortcut_exists = false;
+                                        self.show_toast("已移除桌面快捷方式");
+                                    }
+                                    Err(e) => {
+                                        self.show_toast(format!("移除桌面快捷方式失败: {}", e));
+                                    }
+                                }
+                            }
+                            if ui.button("更新桌面快捷方式").clicked() {
+                                match crate::toast::create_desktop_shortcut() {
+                                    Ok(_) => {
+                                        self.desktop_shortcut_exists = true;
+                                        self.show_toast("已更新桌面快捷方式");
+                                    }
+                                    Err(e) => {
+                                        self.show_toast(format!("更新桌面快捷方式失败: {}", e));
+                                    }
+                                }
+                            }
+                        } else {
+                            let add_btn = egui::Button::new(
+                                egui::RichText::new("添加到桌面快捷方式")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(p.accent);
+                            if ui.add(add_btn).clicked() {
+                                match crate::toast::create_desktop_shortcut() {
+                                    Ok(_) => {
+                                        self.desktop_shortcut_exists = true;
+                                        self.show_toast("已添加到桌面快捷方式");
+                                    }
+                                    Err(e) => {
+                                        self.show_toast(format!("添加桌面快捷方式失败: {}", e));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
