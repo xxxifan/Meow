@@ -454,9 +454,17 @@ pub async fn send_tcp_file(
         })?;
     }
 
-    shared.lock().unwrap().push_log(format!(
+    let mut g = shared.lock().unwrap();
+    g.push_log(format!(
         "[文件] 已加密发送 {} ({} bytes)",
         file_name, total_size
     ));
+    let dev = g.device_name.clone();
+    g.chats.push(crate::app_state::ChatItem {
+        from_pc: true,
+        sender: dev,
+        text: format!("[已加密发送文件] {} ({:.1} KB)", file_name, total_size as f64 / 1024.0),
+        time: crate::app_state::now_hms(),
+    });
     Ok(())
 }
