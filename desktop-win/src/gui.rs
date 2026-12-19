@@ -142,6 +142,7 @@ pub struct MeowApp {
     last_applied_scale: Option<f32>,
     last_native_dpi: f32,
     last_window_title_unread: usize,
+    last_active_transport: String,
 }
 
 impl MeowApp {
@@ -191,6 +192,7 @@ impl MeowApp {
             last_applied_scale: manual_scale,
             last_native_dpi: native_dpi,
             last_window_title_unread: 0,
+            last_active_transport: "NONE".to_string(),
         }
     }
 
@@ -427,7 +429,43 @@ impl eframe::App for MeowApp {
         self.notif_enabled = synced_notif_on;
         self.clipboard_mode = synced_clip_mode;
 
-        let cur_unread = self.shared.lock().unwrap().unread_notification_count();
+        let (cur_unread, cur_transport, cur_peer_name) = {
+            let g = self.shared.lock().unwrap();
+            (
+                g.unread_notification_count(),
+                g.active_transport.clone(),
+                g.peer_name.clone(),
+            )
+        };
+        // 连接状态切换瞬间立刻刷新顶部提示胶囊，不再滞留“正在唤醒/连接中...”
+        if cur_transport != self.last_active_transport {
+            let prev_connected = self.last_active_transport != "NONE";
+            let now_connected = cur_transport != "NONE";
+            self.last_active_transport = cur_transport.clone();
+            if now_connected {
+                let peer = cur_peer_name.as_deref().unwrap_or("手机");
+                let tr_cn = match cur_transport.as_str() {
+                    "LAN" => "局域网",
+                    "WIFI_DIRECT" => "无线直连",
+                    "BLE" => "低功耗蓝牙",
+                    _ => cur_transport.as_str(),
+                };
+                self.show_toast(format!("已连接 {} ({})", peer, tr_cn));
+            } else if prev_connected {
+                let recent_local_pause = self
+                    .last_manual_pause_at
+                    .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
+                    .unwrap_or(false);
+                if !recent_local_pause {
+                    self.show_toast("连接已断开");
+                }
+            }
+        }
+        if let Some((_, ts)) = &self.toast_msg {
+            if ts.elapsed() >= std::time::Duration::from_millis(2500) {
+                self.toast_msg = None;
+            }
+        }
         if cur_unread != self.last_window_title_unread {
             self.last_window_title_unread = cur_unread;
             let title = if cur_unread > 0 {
@@ -593,10 +631,8 @@ impl eframe::App for MeowApp {
                             }
                             apply_theme(ctx, new_dark);
                         }
-                        if let Some((msg, ts)) = &self.toast_msg {
-                            if ts.elapsed().as_secs() < 4 {
-                                pill_badge(ui, None, p.accent_soft, p.accent, msg);
-                            }
+                        if let Some((msg, _)) = &self.toast_msg {
+                            pill_badge(ui, None, p.accent_soft, p.accent, msg);
                         }
                     });
                 });
