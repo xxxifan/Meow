@@ -100,8 +100,12 @@ fn spawn_backend_engine(
     let tcp_s = Arc::clone(&tcp_state);
     let in_tcp = inbound_tx.clone();
     rt.block_on(async move {
-        if let Err(e) = start_tcp_server(DEFAULT_LAN_PORT, shared_tcp, tcp_s, in_tcp).await {
-            eprintln!("TCP 启动失败: {}", e);
+        if let Err(e) = start_tcp_server(DEFAULT_LAN_PORT, shared_tcp.clone(), tcp_s, in_tcp).await
+        {
+            shared_tcp
+                .lock()
+                .unwrap()
+                .push_log(format!("[TCP] 端口 {} 启动失败: {}", DEFAULT_LAN_PORT, e));
         }
     });
 
@@ -589,6 +593,21 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let self_test = args.iter().any(|a| a == "--self-test");
 
+    // 单实例保护：若已有实例正在运行（含隐藏在托盘），直接唤起原窗口并退出，杜绝重复开窗抢端口
+    let single_instance_sock = if !self_test {
+        match std::net::UdpSocket::bind("127.0.0.1:45891") {
+            Ok(sock) => Some(sock),
+            Err(_) => {
+                if let Ok(client) = std::net::UdpSocket::bind("127.0.0.1:0") {
+                    let _ = client.send_to(b"SHOW", "127.0.0.1:45891");
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     if !self_test {
         toast::init_toast_aumid();
     }
@@ -619,6 +638,24 @@ fn main() -> Result<()> {
         Arc::clone(&allow_real_exit),
     )
     .ok();
+
+    // 监听第二次双击发来的 SHOW 唤醒指令，把藏在托盘的主窗口拉到前台
+    if let Some(sock) = single_instance_sock {
+        let ctx_ref = Arc::clone(&egui_ctx_slot);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 32];
+            while let Ok((n, _)) = sock.recv_from(&mut buf) {
+                if &buf[..n] == b"SHOW" {
+                    if let Some(ctx) = ctx_ref.lock().unwrap().as_ref() {
+                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        });
+    }
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
