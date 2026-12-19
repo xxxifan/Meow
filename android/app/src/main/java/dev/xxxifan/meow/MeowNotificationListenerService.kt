@@ -1,4 +1,4 @@
-package dev.poc.crosssync
+package dev.xxxifan.meow
 
 import android.app.Notification
 import android.app.RemoteInput
@@ -11,7 +11,7 @@ import android.service.notification.StatusBarNotification
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
-class CrossSyncNotificationListenerService : NotificationListenerService() {
+class MeowNotificationListenerService : NotificationListenerService() {
 
     private data class ReplyHandle(
         val action: Notification.Action,
@@ -20,7 +20,7 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
 
     companion object {
         @Volatile
-        private var instance: CrossSyncNotificationListenerService? = null
+        private var instance: MeowNotificationListenerService? = null
         private val replyHandles = ConcurrentHashMap<String, ReplyHandle>()
         private val syncedNotifKeys = ConcurrentHashMap.newKeySet<String>()
 
@@ -30,7 +30,7 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
             if (instance != null) return
             runCatching {
                 requestRebind(
-                    ComponentName(context, CrossSyncNotificationListenerService::class.java)
+                    ComponentName(context, MeowNotificationListenerService::class.java)
                 )
             }
         }
@@ -129,7 +129,7 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
         val extras = sbn.notification.extras
-        val allowSelfTest = extras.getBoolean("crosssync_allow_forward", false)
+        val allowSelfTest = extras.getBoolean("meow_allow_forward", false)
         if (sbn.packageName == packageName && !allowSelfTest) return
         if (PocState.notificationsMode == "OFF") return
         val isActive = PocState.lifecycleState.startsWith("ACTIVE")

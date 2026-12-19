@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 pub const BLE_COMPANY_ID: u16 = 0xFFFF;
-/// v2 BLE 唤醒载荷前缀: "CS" + version(0x02)
-pub const BLE_WAKE_MAGIC_V2: [u8; 3] = [0x43, 0x53, 0x02];
+/// v2 BLE 唤醒载荷前缀: "MW" + version(0x02)
+pub const BLE_WAKE_MAGIC_V2: [u8; 3] = [0x4D, 0x57, 0x02];
 pub const DEFAULT_LAN_PORT: u16 = 45890;
 
 pub const SERVICE_UUID_STR: &str = "7b5e0001-8c3d-4a2b-9f1e-6d4c2b8a1000";
@@ -17,7 +17,7 @@ pub const FRAME_ENC_CONTROL: u8 = 0x02;
 pub const FRAME_ENC_FILE_CHUNK: u8 = 0x03;
 
 /// 构造 17 字节 BLE 唤醒广播载荷：
-/// [0..3]="CS\x02" | [3..11]=RollingWakeTag(8B) | [11..15]=LAN IPv4(4B) | [15..17]=LAN Port(2B BE)
+/// [0..3]="MW\x02" | [3..11]=RollingWakeTag(8B) | [11..15]=LAN IPv4(4B) | [15..17]=LAN Port(2B BE)
 pub fn build_ble_wake_payload_v2(lan_ip: Option<&str>, lan_port: u16) -> (u64, Vec<u8>, String) {
     let window = current_time_window();
     let tag = compute_rolling_tag(window);

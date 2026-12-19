@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.CrossSync" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Theme.Meow" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">#3B82F6</item>
         <item name="colorOnPrimary">#FFFFFF</item>
         <item name="colorPrimaryContainer">#DBEAFE</item>

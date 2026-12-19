@@ -1,4 +1,4 @@
-package dev.poc.crosssync
+package dev.xxxifan.meow
 
 import android.content.Intent
 import android.service.quicksettings.Tile

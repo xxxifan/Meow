@@ -1,4 +1,4 @@
-package dev.poc.crosssync
+package dev.xxxifan.meow
 
 import android.annotation.SuppressLint
 import android.app.Notification
@@ -50,16 +50,16 @@ import java.util.concurrent.atomic.AtomicInteger
 class SyncSessionService : Service() {
 
     companion object {
-        const val ACTION_START_FROM_WAKE = "dev.poc.crosssync.START_FROM_WAKE_V2"
-        const val ACTION_CONNECT_LAN_MANUAL = "dev.poc.crosssync.CONNECT_LAN_MANUAL_V2"
-        const val ACTION_CONNECT_BLE_WFD = "dev.poc.crosssync.CONNECT_BLE_WFD_V2"
-        const val ACTION_STOP_TO_STANDBY = "dev.poc.crosssync.STOP_TO_STANDBY_V2"
-        const val ACTION_STOP_TO_DEEP_OFF = "dev.poc.crosssync.STOP_TO_DEEP_OFF_V2"
-        const val ACTION_PUSH_CLIPBOARD = "dev.poc.crosssync.PUSH_CLIPBOARD_V2"
-        const val ACTION_UPDATE_CLIPBOARD_MODE = "dev.poc.crosssync.UPDATE_CLIPBOARD_MODE_V2"
-        const val ACTION_UPDATE_IGNORE_SYSTEM_NOTIFS = "dev.poc.crosssync.UPDATE_IGNORE_SYS_NOTIFS_V2"
-        const val ACTION_SEND_CHAT = "dev.poc.crosssync.SEND_CHAT_V2"
-        const val ACTION_SEND_FILE_URI = "dev.poc.crosssync.SEND_FILE_URI_V2"
+        const val ACTION_START_FROM_WAKE = "dev.xxxifan.meow.START_FROM_WAKE_V2"
+        const val ACTION_CONNECT_LAN_MANUAL = "dev.xxxifan.meow.CONNECT_LAN_MANUAL_V2"
+        const val ACTION_CONNECT_BLE_WFD = "dev.xxxifan.meow.CONNECT_BLE_WFD_V2"
+        const val ACTION_STOP_TO_STANDBY = "dev.xxxifan.meow.STOP_TO_STANDBY_V2"
+        const val ACTION_STOP_TO_DEEP_OFF = "dev.xxxifan.meow.STOP_TO_DEEP_OFF_V2"
+        const val ACTION_PUSH_CLIPBOARD = "dev.xxxifan.meow.PUSH_CLIPBOARD_V2"
+        const val ACTION_UPDATE_CLIPBOARD_MODE = "dev.xxxifan.meow.UPDATE_CLIPBOARD_MODE_V2"
+        const val ACTION_UPDATE_IGNORE_SYSTEM_NOTIFS = "dev.xxxifan.meow.UPDATE_IGNORE_SYS_NOTIFS_V2"
+        const val ACTION_SEND_CHAT = "dev.xxxifan.meow.SEND_CHAT_V2"
+        const val ACTION_SEND_FILE_URI = "dev.xxxifan.meow.SEND_FILE_URI_V2"
 
         const val EXTRA_LAN_IP = "lan_ip"
         const val EXTRA_LAN_PORT = "lan_port"
@@ -68,8 +68,8 @@ class SyncSessionService : Service() {
         const val EXTRA_CLIPBOARD_MODE = "clipboard_mode"
         const val EXTRA_IGNORE_SYSTEM_NOTIFS = "ignore_system_notifications"
 
-        private const val CHANNEL_SESSION = "crosssync_session"
-        private const val CHANNEL_MSG = "crosssync_msg"
+        private const val CHANNEL_SESSION = "meow_session"
+        private const val CHANNEL_MSG = "meow_msg"
         private const val NOTIF_ID_FOREGROUND = 1001
         private const val BLE_CHUNK_MAX = 180
 
@@ -83,7 +83,7 @@ class SyncSessionService : Service() {
             runCatching {
                 if (wakeLock == null) {
                     val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-                    wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "CrossSync:ScreenOffWake")
+                    wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Meow:ScreenOffWake")
                     wakeLock?.setReferenceCounted(false)
                 }
                 wakeLock?.acquire(timeoutMs)
@@ -265,7 +265,7 @@ class SyncSessionService : Service() {
     private fun ensureChannels() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_SESSION, "CrossSync 加密会话", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_SESSION, "Meow 加密会话", NotificationManager.IMPORTANCE_LOW)
         )
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_MSG, "来自 PC 的加密消息", NotificationManager.IMPORTANCE_DEFAULT)
@@ -275,7 +275,7 @@ class SyncSessionService : Service() {
     private fun buildSessionNotification(text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_SESSION)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("CrossSync E2EE 互联")
+            .setContentTitle("Meow E2EE 互联")
             .setContentText(text)
             .setOngoing(true)
             .build()
@@ -380,14 +380,14 @@ class SyncSessionService : Service() {
 
                 startTcpHeartbeat()
                 if (PocState.notificationsMode != "OFF") {
-                    CrossSyncNotificationListenerService.requestBind(this)
+                    MeowNotificationListenerService.requestBind(this)
                     mainHandler.postDelayed({
                         if (tcpConnected.get() &&
                             PocState.notificationsMode != "OFF" &&
-                            !CrossSyncNotificationListenerService.isBound()
+                            !MeowNotificationListenerService.isBound()
                         ) {
                             PocState.log("[通知] 检测到通知监听尚未就绪，自动重试绑定...")
-                            CrossSyncNotificationListenerService.requestBind(this)
+                            MeowNotificationListenerService.requestBind(this)
                         }
                     }, 1500)
                 }
@@ -787,7 +787,7 @@ class SyncSessionService : Service() {
                 PocState.log("[BLE] 🔒 BLE P-256 + AES-256-GCM 握手成功！")
 
                 if (PocState.notificationsMode != "OFF") {
-                    CrossSyncNotificationListenerService.requestBind(this)
+                    MeowNotificationListenerService.requestBind(this)
                 }
 
                 // 非同局域网默认自动请求 Wi-Fi Direct 高速直连！
@@ -960,7 +960,7 @@ class SyncSessionService : Service() {
                         lastSyncedClipSha256 = WakeCrypto.sha256Hex(text.toByteArray(Charsets.UTF_8))
                         mainHandler.post {
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("CrossSync", text))
+                            cm.setPrimaryClip(ClipData.newPlainText("Meow", text))
                             PocState.log("[$transport] 已写入来自 $origin 的加密剪贴板 (${text.length}字)")
                         }
                     }
@@ -975,7 +975,7 @@ class SyncSessionService : Service() {
                 "NotificationReply" -> {
                     val key = obj.optString("notif_key")
                     val reply = obj.optString("reply_text")
-                    val (ok, msg) = CrossSyncNotificationListenerService.replyToNotification(this, key, reply)
+                    val (ok, msg) = MeowNotificationListenerService.replyToNotification(this, key, reply)
                     PocState.log("[$transport] 远程回复 ($key): ok=$ok ($msg)")
                     enqueueOutboundControl(JSONObject().apply {
                         put("type", "NotificationReplyResult")
@@ -986,7 +986,7 @@ class SyncSessionService : Service() {
                 }
                 "NotificationDismiss" -> {
                     val key = obj.optString("notif_key")
-                    CrossSyncNotificationListenerService.dismissNotification(key)
+                    MeowNotificationListenerService.dismissNotification(key)
                     PocState.log("[$transport] 已远程清除通知: $key")
                 }
                 "ChatMessage" -> {
@@ -1003,7 +1003,7 @@ class SyncSessionService : Service() {
                     val hash = obj.getString("sha256")
                     val dir = File(
                         getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir,
-                        "CrossSync"
+                        "Meow"
                     ).apply { mkdirs() }
                     val target = File(dir, fname)
                     incomingFiles[tid] = IncomingFile(fname, size, 0L, hash, target, FileOutputStream(target))
@@ -1037,7 +1037,7 @@ class SyncSessionService : Service() {
                 text = "${inc.fileName} (${inc.expectedSize / 1024} KB) · 已加密保存",
                 isFile = true
             )
-            showIncomingMessageNotification("CrossSync 文件接收", "${inc.fileName} (${if (ok) "校验通过" else "校验失败"})")
+            showIncomingMessageNotification("Meow 文件接收", "${inc.fileName} (${if (ok) "校验通过" else "校验失败"})")
             enqueueOutboundControl(JSONObject().apply {
                 put("type", "FileComplete")
                 put("transfer_id", tid)
@@ -1058,9 +1058,9 @@ class SyncSessionService : Service() {
         PocState.clipboardMode = clip
         PocState.ignoreSystemNotifications = ignoreSys
         if (notif == "OFF") {
-            CrossSyncNotificationListenerService.requestUnbindIfBound()
+            MeowNotificationListenerService.requestUnbindIfBound()
         } else if (PocState.lifecycleState.startsWith("ACTIVE")) {
-            CrossSyncNotificationListenerService.requestBind(this)
+            MeowNotificationListenerService.requestBind(this)
         }
         updateAutoClipboardListener(clip == "AUTO_SESSION", leaseSec)
         PocState.notifyUi()
@@ -1236,7 +1236,7 @@ class SyncSessionService : Service() {
         bleE2ee = null
 
         if (targetState == "DEEP_OFF") {
-            CrossSyncNotificationListenerService.requestUnbindIfBound()
+            MeowNotificationListenerService.requestUnbindIfBound()
             StandbyManager.disableHardwareStandby(this, markDeepOff = true)
         } else {
             // L1 硬件待机时不反复 unbind 通知服务（非活跃直接 return，零网络零耗电），避免 Android 15 节流导致重连后漏通知

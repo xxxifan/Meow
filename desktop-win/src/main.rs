@@ -677,7 +677,7 @@ fn main() -> Result<()> {
         let ctx_slot = Arc::new(Mutex::new(None));
         toast::show_phone_notification_toast(
             "test-toast-key".to_string(),
-            "CrossSync",
+            "Meow",
             "桌面通知测试",
             "如果你在右下角看到这条横幅并在通知中心可见，说明原生 Toast 通道已完全打通！",
             true,
@@ -762,16 +762,16 @@ fn main() -> Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([init_w, init_h])
             .with_min_inner_size([920.0, 600.0])
-            .with_title("CrossSync"),
+            .with_title("Meow"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "CrossSync",
+        "Meow",
         options,
         Box::new(move |cc| {
             *egui_ctx_slot.lock().unwrap() = Some(cc.egui_ctx.clone());
-            Ok(Box::new(gui::CrossSyncApp::new(
+            Ok(Box::new(gui::MeowApp::new(
                 cc,
                 shared,
                 cmd_tx,
@@ -806,7 +806,7 @@ async fn run_v2_self_test(
         let mut mgr = wifi_direct.lock().unwrap();
         mgr.start_go()?
     };
-    assert!(wd_info.ssid.starts_with("DIRECT-CS-"));
+    assert!(wd_info.ssid.starts_with("DIRECT-MW-"));
     println!(
         "[PASS 2/5] WinRT Wi-Fi Direct GO 临时热点真实启停通过 (SSID={}, IP={})",
         wd_info.ssid, wd_info.host_ip

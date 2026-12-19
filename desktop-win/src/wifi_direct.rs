@@ -62,7 +62,7 @@ impl WifiDirectManager {
             .take(12)
             .map(char::from)
             .collect();
-        let ssid = format!("DIRECT-CS-{}", suffix.to_uppercase());
+        let ssid = format!("DIRECT-MW-{}", suffix.to_uppercase());
 
         legacy.SetSsid(&HSTRING::from(&ssid))?;
         let cred = legacy.Passphrase()?;

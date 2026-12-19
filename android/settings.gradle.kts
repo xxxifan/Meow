@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "CrossSyncPoC"
+rootProject.name = "Meow"
 include(":app")

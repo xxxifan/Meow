@@ -21,7 +21,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="CrossSync"
+            android:text="Meow"
             android:textAppearance="?attr/textAppearanceHeadlineSmall"
             android:textStyle="bold" />
 
@@ -162,7 +162,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="6dp"
                             android:alpha="0.75"
-                            android:text="在电脑上打开 CrossSync 后，手机将自动建立加密连接"
+                            android:text="在电脑上打开 Meow 后，手机将自动建立加密连接"
                             android:textSize="13sp" />
 
                         <com.google.android.material.button.MaterialButton
@@ -565,7 +565,7 @@
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:hint="192.168.1.51"
+                                android:hint="例如 192.168.1.100（留空则自动发现）"
                                 android:inputType="textUri"
                                 android:textSize="14sp" />
 
@@ -607,7 +607,7 @@
                             android:layout_marginTop="6dp"
                             android:alpha="0.75"
                             android:lineSpacingExtra="3dp"
-                            android:text="• 零服务器纯本地通信，所有通知、消息、剪贴板与文件均经 P-256 ECDH + AES-256-GCM 端到端加密。\n• 同局域网优先直连；使用移动数据或跨网段时自动通过低功耗蓝牙协商无线直连（Wi-Fi Direct）。\n• 接收文件保存于 Android/data/dev.poc.crosssync/files/Download/CrossSync。"
+                            android:text="• 零服务器纯本地通信，所有通知、消息、剪贴板与文件均经 P-256 ECDH + AES-256-GCM 端到端加密。\n• 同局域网优先直连；使用移动数据或跨网段时自动通过低功耗蓝牙协商无线直连（Wi-Fi Direct）。\n• 接收文件保存于 Android/data/dev.xxxifan.meow/files/Download/Meow。"
                             android:textSize="12.5sp" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>

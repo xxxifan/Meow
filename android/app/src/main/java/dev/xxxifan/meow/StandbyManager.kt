@@ -1,4 +1,4 @@
-package dev.poc.crosssync
+package dev.xxxifan.meow
 
 import android.annotation.SuppressLint
 import android.app.PendingIntent
@@ -10,7 +10,7 @@ import android.content.Intent
 import android.os.Build
 
 object StandbyManager {
-    private const val ACTION_BLE_WAKE = "dev.poc.crosssync.ACTION_BLE_WAKE_V2"
+    private const val ACTION_BLE_WAKE = "dev.xxxifan.meow.ACTION_BLE_WAKE_V2"
     private const val REQ_CODE_BLE_WAKE = 20262
 
     private fun buildPendingIntent(context: Context): PendingIntent {
@@ -31,7 +31,7 @@ object StandbyManager {
             return false
         }
 
-        // 仅用 3 字节紧凑前缀匹配 CompanyId(0xFFFF) + "CS\x02"，确保高通/三星息屏硬件过滤 100% 命中
+        // 仅用 3 字节紧凑前缀匹配 CompanyId(0xFFFF) + "MW\x02"，确保高通/三星息屏硬件过滤 100% 命中
         val data = WakeCrypto.BLE_WAKE_MAGIC_V2.copyOf()
         val mask = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte())
 

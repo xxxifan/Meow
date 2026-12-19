@@ -21,7 +21,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 use windows::Win32::UI::Shell::{IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink};
 
-const APP_AUMID: &str = "CrossSync.Desktop";
+const APP_AUMID: &str = "Meow.Desktop";
 
 /// 创建/更新开始菜单快捷方式并写入 System.AppUserModel.ID，这是 Windows 10/11 非打包 Win32 程序弹出原生 Toast 并进入通知中心的硬性要求
 /// 必须在独立子线程中初始化/反初始化 COM，绝不污染主 GUI 线程的 STA / OleInitialize 状态
@@ -38,7 +38,7 @@ fn ensure_start_menu_shortcut() -> Result<()> {
         .join("Windows")
         .join("Start Menu")
         .join("Programs")
-        .join("CrossSync.lnk");
+        .join("Meow.lnk");
 
     std::thread::spawn(move || -> Result<()> {
         unsafe {
@@ -49,7 +49,7 @@ fn ensure_start_menu_shortcut() -> Result<()> {
                     CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
                 let exe_h = HSTRING::from(exe_path.to_string_lossy().as_ref());
                 let dir_h = HSTRING::from(exe_dir.to_string_lossy().as_ref());
-                let desc_h = HSTRING::from("CrossSync 跨端低功耗加密互联");
+                let desc_h = HSTRING::from("Meow 跨端低功耗加密互联");
 
                 shell_link.SetPath(PCWSTR(exe_h.as_ptr()))?;
                 shell_link.SetWorkingDirectory(PCWSTR(dir_h.as_ptr()))?;
@@ -102,7 +102,7 @@ pub fn init_toast_aumid() {
         .is_ok()
         {
             let name = HSTRING::from("DisplayName");
-            let val: Vec<u16> = "CrossSync\0".encode_utf16().collect();
+            let val: Vec<u16> = "Meow\0".encode_utf16().collect();
             let val_bytes =
                 std::slice::from_raw_parts(val.as_ptr() as *const u8, val.len() * 2);
             let _ = RegSetValueExW(

@@ -40,7 +40,7 @@ fn find_main_window_hwnd() -> Option<isize> {
             let len = GetWindowTextW(hwnd, &mut title);
             if len > 0 {
                 let s = String::from_utf16_lossy(&title[..len as usize]);
-                if s.starts_with("CrossSync") {
+                if s.starts_with("Meow") {
                     ctx.found = hwnd.0 as isize;
                     return BOOL(0);
                 }
@@ -164,10 +164,10 @@ impl TrayController {
         allow_real_exit: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         let menu = Menu::new();
-        let item_show = MenuItem::new("打开 CrossSync 主窗口", true, None);
+        let item_show = MenuItem::new("打开 Meow 主窗口", true, None);
         let item_wake = MenuItem::new("唤醒并连接手机", true, None);
         let item_sleep = MenuItem::new("暂停连接（手机零后台待机）", true, None);
-        let item_quit = MenuItem::new("退出 CrossSync", true, None);
+        let item_quit = MenuItem::new("退出 Meow", true, None);
 
         let id_show: MenuId = item_show.id().clone();
         let id_wake: MenuId = item_wake.id().clone();
@@ -184,7 +184,7 @@ impl TrayController {
         let icon = generate_brand_icon()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("CrossSync — 跨端加密互联")
+            .with_tooltip("Meow — 跨端低功耗加密互联")
             .with_icon(icon)
             .build()?;
 

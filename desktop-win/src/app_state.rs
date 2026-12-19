@@ -88,7 +88,9 @@ pub struct AppSharedState {
 
 impl AppSharedState {
     pub fn new(device_name: String, capabilities: LocalCapabilities, config: AppConfig) -> Self {
-        let download_dir = PathBuf::from(r"E:\Gemini\Project\CrossSyncPoC\downloads");
+        let download_dir = std::env::var("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Downloads").join("Meow"))
+            .unwrap_or_else(|_| PathBuf::from("downloads"));
         let _ = std::fs::create_dir_all(&download_dir);
         let mut features = FeatureConfig::default();
         features.ignore_system_notifications = config.ignore_system_notifications;

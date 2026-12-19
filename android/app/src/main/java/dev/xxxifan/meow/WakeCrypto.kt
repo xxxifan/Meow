@@ -1,4 +1,4 @@
-package dev.poc.crosssync
+package dev.xxxifan.meow
 
 import java.math.BigInteger
 import java.nio.ByteBuffer
@@ -29,9 +29,9 @@ data class ParsedWakeV2(
 )
 
 object WakeCrypto {
-    val MASTER_KEY: ByteArray = "cross-sync-poc-wake-key-2026-v01".toByteArray(Charsets.UTF_8)
+    val MASTER_KEY: ByteArray = "meow-sync-default-key-2026-v1".toByteArray(Charsets.UTF_8)
     const val BLE_COMPANY_ID: Int = 0xFFFF
-    val BLE_WAKE_MAGIC_V2: ByteArray = byteArrayOf(0x43, 0x53, 0x02) // "CS" + v2
+    val BLE_WAKE_MAGIC_V2: ByteArray = byteArrayOf(0x4D, 0x57, 0x02) // "MW" + v2
     const val WAKE_WINDOW_SECS: Long = 30L
     const val DEFAULT_LAN_PORT: Int = 45890
 
@@ -59,7 +59,7 @@ object WakeCrypto {
 
     /**
      * 解析 17 字节 v2 唤醒载荷:
-     * [0..3]="CS\x02" | [3..11]=RollingWakeTag(8B) | [11..15]=LAN IPv4(4B) | [15..17]=LAN Port(2B BE)
+     * [0..3]="MW\x02" | [3..11]=RollingWakeTag(8B) | [11..15]=LAN IPv4(4B) | [15..17]=LAN Port(2B BE)
      */
     fun parseWakePayloadV2(mfgBytes: ByteArray): ParsedWakeV2? {
         if (mfgBytes.size < 17) return null
@@ -165,8 +165,8 @@ object WakeCrypto {
         System.arraycopy(serverNonce, 0, ikm, shared.size + myNonce.size, serverNonce.size)
 
         val prk = hkdfExtract(MASTER_KEY, ikm)
-        val keyC2s = hkdfExpand32(prk, "crosssync-c2s-v2")
-        val keyS2c = hkdfExpand32(prk, "crosssync-s2c-v2")
+        val keyC2s = hkdfExpand32(prk, "meow-c2s-v2")
+        val keyS2c = hkdfExpand32(prk, "meow-s2c-v2")
 
         return E2eeSession(
             txKey = keyC2s,
@@ -395,7 +395,7 @@ object PocState {
         while (logs.size > 160) {
             logs.removeAt(0)
         }
-        android.util.Log.i("CrossSyncPoC", msg)
+        android.util.Log.i("Meow", msg)
         notifyChanged()
     }
 

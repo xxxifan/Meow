@@ -1,4 +1,4 @@
-package dev.poc.crosssync
+package dev.xxxifan.meow
 
 import android.app.NotificationManager
 import android.app.RemoteInput
@@ -9,10 +9,10 @@ import androidx.core.app.NotificationCompat
 
 class TestNotificationReplyReceiver : BroadcastReceiver() {
     companion object {
-        const val ACTION_TEST_REPLY = "dev.poc.crosssync.ACTION_TEST_NOTIF_REPLY"
+        const val ACTION_TEST_REPLY = "dev.xxxifan.meow.ACTION_TEST_NOTIF_REPLY"
         const val KEY_TEST_REPLY = "key_test_reply_text"
         const val EXTRA_NOTIF_ID = "extra_test_notif_id"
-        const val CHANNEL_TEST_NOTIF = "crosssync_test_notif"
+        const val CHANNEL_TEST_NOTIF = "meow_test_notif"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -28,7 +28,7 @@ class TestNotificationReplyReceiver : BroadcastReceiver() {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val updated = NotificationCompat.Builder(context, CHANNEL_TEST_NOTIF)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("CrossSync 测试通知（已回复）")
+            .setContentTitle("Meow 测试通知（已回复）")
             .setContentText("已收到桌面回复：$replyText")
             .setAutoCancel(true)
             .build()

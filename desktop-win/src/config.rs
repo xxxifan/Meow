@@ -43,7 +43,7 @@ impl AppConfig {
         let base = std::env::var("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
-        let dir = base.join("CrossSync");
+        let dir = base.join("Meow");
         let _ = std::fs::create_dir_all(&dir);
         dir.join("config.json")
     }

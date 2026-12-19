@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 type HmacSha256 = Hmac<Sha256>;
 
 /// 共享配对根密钥（PoC 预置，后续可扩展为二维码/SPAKE2 动态配对写入系统凭证库）
-pub const MASTER_KEY: &[u8] = b"cross-sync-poc-wake-key-2026-v01";
+pub const MASTER_KEY: &[u8] = b"meow-sync-default-key-2026-v1";
 pub const WAKE_WINDOW_SECS: u64 = 30;
 
 pub fn current_time_window() -> u64 {
@@ -117,8 +117,8 @@ impl EphemeralKeyPair {
         ikm.extend_from_slice(&self.nonce);
 
         let prk = hkdf_extract(MASTER_KEY, &ikm);
-        let key_c2s = hkdf_expand_32(&prk, b"crosssync-c2s-v2");
-        let key_s2c = hkdf_expand_32(&prk, b"crosssync-s2c-v2");
+        let key_c2s = hkdf_expand_32(&prk, b"meow-c2s-v2");
+        let key_s2c = hkdf_expand_32(&prk, b"meow-s2c-v2");
 
         Ok(E2eeSession::new(key_s2c, key_c2s, *b"S2C\0", *b"C2S\0"))
     }
@@ -138,8 +138,8 @@ impl EphemeralKeyPair {
         ikm.extend_from_slice(server_nonce);
 
         let prk = hkdf_extract(MASTER_KEY, &ikm);
-        let key_c2s = hkdf_expand_32(&prk, b"crosssync-c2s-v2");
-        let key_s2c = hkdf_expand_32(&prk, b"crosssync-s2c-v2");
+        let key_c2s = hkdf_expand_32(&prk, b"meow-c2s-v2");
+        let key_s2c = hkdf_expand_32(&prk, b"meow-s2c-v2");
 
         Ok(E2eeSession::new(key_c2s, key_s2c, *b"C2S\0", *b"S2C\0"))
     }

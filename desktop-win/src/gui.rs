@@ -122,7 +122,7 @@ pub fn compute_initial_window_size(manual_scale: Option<f32>) -> (f32, f32) {
     (desired_w, desired_h)
 }
 
-pub struct CrossSyncApp {
+pub struct MeowApp {
     shared: SharedState,
     cmd_tx: UnboundedSender<UiCommand>,
     allow_real_exit: Arc<AtomicBool>,
@@ -144,7 +144,7 @@ pub struct CrossSyncApp {
     last_window_title_unread: usize,
 }
 
-impl CrossSyncApp {
+impl MeowApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         shared: SharedState,
@@ -353,7 +353,7 @@ fn avatar_color(name: &str) -> egui::Color32 {
     palette[hash % palette.len()]
 }
 
-impl eframe::App for CrossSyncApp {
+impl eframe::App for MeowApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.cmd_tx.send(UiCommand::Shutdown);
     }
@@ -431,9 +431,9 @@ impl eframe::App for CrossSyncApp {
         if cur_unread != self.last_window_title_unread {
             self.last_window_title_unread = cur_unread;
             let title = if cur_unread > 0 {
-                format!("CrossSync ({} 条未读通知)", cur_unread)
+                format!("Meow ({} 条未读通知)", cur_unread)
             } else {
-                "CrossSync".to_string()
+                "Meow".to_string()
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
@@ -502,15 +502,15 @@ impl eframe::App for CrossSyncApp {
                     ui.painter().text(
                         logo_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "CS",
-                        egui::FontId::proportional(14.0),
+                        "MW",
+                        egui::FontId::proportional(13.5),
                         egui::Color32::WHITE,
                     );
 
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
-                            egui::RichText::new("CrossSync")
+                            egui::RichText::new("Meow")
                                 .size(16.0)
                                 .strong()
                                 .color(p.text_primary),
@@ -665,7 +665,7 @@ impl eframe::App for CrossSyncApp {
     }
 }
 
-impl CrossSyncApp {
+impl MeowApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let (
             connected,
@@ -2293,7 +2293,7 @@ impl CrossSyncApp {
                     ui.vertical(|ui| {
                         ui.label("高优先级通知（置顶与紧急场景）");
                         ui.label(
-                            egui::RichText::new("设为系统高优先级；如需“请勿打扰”期间也弹横幅，请点击下方按钮将 CrossSync 加入优先通知")
+                            egui::RichText::new("设为系统高优先级；如需“请勿打扰”期间也弹横幅，请点击下方按钮将 Meow 加入优先通知")
                                 .size(11.0)
                                 .color(p.text_muted),
                         );
@@ -2350,7 +2350,7 @@ impl CrossSyncApp {
                         let ctx_slot = Arc::new(std::sync::Mutex::new(Some(ctx.clone())));
                         match crate::toast::show_phone_notification_toast(
                             "local-test".to_string(),
-                            "CrossSync",
+                            "Meow",
                             "桌面通知测试",
                             "如果您在右下角看到横幅并在通知中心可见，说明系统原生提醒已就绪",
                             true,
@@ -2365,7 +2365,7 @@ impl CrossSyncApp {
                     }
                     if ui
                         .button("打开 Windows 优先通知设置（允许勿扰弹窗）")
-                        .on_hover_text("在 Windows 通知设置中点击「设置优先通知」并添加 CrossSync")
+                        .on_hover_text("在 Windows 通知设置中点击「设置优先通知」并添加 Meow")
                         .clicked()
                     {
                         let _ = std::process::Command::new("explorer")

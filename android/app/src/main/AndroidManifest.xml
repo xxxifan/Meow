@@ -35,9 +35,9 @@
 
     <application
         android:allowBackup="false"
-        android:label="CrossSync"
+        android:label="Meow"
         android:supportsRtl="true"
-        android:theme="@style/Theme.CrossSync">
+        android:theme="@style/Theme.Meow">
 
         <activity
             android:name=".MainActivity"
@@ -62,9 +62,9 @@
             android:foregroundServiceType="connectedDevice" />
 
         <service
-            android:name=".CrossSyncNotificationListenerService"
+            android:name=".MeowNotificationListenerService"
             android:exported="true"
-            android:label="CrossSync 通知同步"
+            android:label="Meow 通知同步"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
@@ -74,7 +74,7 @@
         <service
             android:name=".SyncTileService"
             android:exported="true"
-            android:label="CrossSync 互联"
+            android:label="Meow 互联"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />

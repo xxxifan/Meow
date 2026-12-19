@@ -1,4 +1,4 @@
-package dev.poc.crosssync
+package dev.xxxifan.meow
 
 import android.Manifest
 import android.content.Context
@@ -66,7 +66,7 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var autoConnectRunnable: Runnable? = null
 
-    private val prefs by lazy { getSharedPreferences("crosssync_prefs", Context.MODE_PRIVATE) }
+    private val prefs by lazy { getSharedPreferences("meow_prefs", Context.MODE_PRIVATE) }
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -126,7 +126,7 @@ class MainActivity : AppCompatActivity() {
         etPcIp = findViewById(R.id.etPcIp)
         switchIgnoreSystemNotifs = findViewById(R.id.switchIgnoreSystemNotifs)
 
-        etPcIp.setText(prefs.getString("pc_ip", "192.168.1.51"))
+        etPcIp.setText(prefs.getString("pc_ip", ""))
         PocState.ignoreSystemNotifications = prefs.getBoolean("ignore_sys_notifs", false)
 
         // 底部三栏切换
@@ -158,7 +158,7 @@ class MainActivity : AppCompatActivity() {
                 })
                 Toast.makeText(this, "已暂停连接，进入低功耗待命", Toast.LENGTH_SHORT).show()
             } else {
-                val savedIp = prefs.getString("pc_ip", "192.168.1.51")?.trim().orEmpty()
+                val savedIp = prefs.getString("pc_ip", "")?.trim().orEmpty()
                 val i = Intent(this, SyncSessionService::class.java).apply {
                     action = if (savedIp.isNotEmpty()) {
                         SyncSessionService.ACTION_CONNECT_LAN_MANUAL
@@ -190,7 +190,7 @@ class MainActivity : AppCompatActivity() {
                     action = SyncSessionService.ACTION_STOP_TO_DEEP_OFF
                 })
                 StandbyManager.disableHardwareStandby(this, markDeepOff = true)
-                CrossSyncNotificationListenerService.requestUnbindIfBound()
+                MeowNotificationListenerService.requestUnbindIfBound()
                 Toast.makeText(this, "已彻底关闭自动待机", Toast.LENGTH_SHORT).show()
             }
             refreshUi()
@@ -348,7 +348,7 @@ class MainActivity : AppCompatActivity() {
                 PocState.lifecycleState == "DEEP_OFF"
             if (!stillDisconnected) return@Runnable
 
-            val savedIp = prefs.getString("pc_ip", "192.168.1.51")?.trim().orEmpty()
+            val savedIp = prefs.getString("pc_ip", "")?.trim().orEmpty()
             PocState.log("[自动连接] 页面恢复后检测到断开，1秒缓冲完成，自动发起加密连接...")
             val i = Intent(this, SyncSessionService::class.java).apply {
                 action = if (savedIp.isNotEmpty()) {
@@ -394,7 +394,7 @@ class MainActivity : AppCompatActivity() {
         nm.createNotificationChannel(
             android.app.NotificationChannel(
                 TestNotificationReplyReceiver.CHANNEL_TEST_NOTIF,
-                "CrossSync 测试通知",
+                "Meow 测试通知",
                 android.app.NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "用于测试手机通知实时同步、桌面弹窗与远程回复"
@@ -420,12 +420,12 @@ class MainActivity : AppCompatActivity() {
 
         val timeStr = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
         val extras = Bundle().apply {
-            putBoolean("crosssync_allow_forward", true)
+            putBoolean("meow_allow_forward", true)
         }
 
         val notif = androidx.core.app.NotificationCompat.Builder(this, TestNotificationReplyReceiver.CHANNEL_TEST_NOTIF)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("CrossSync 测试通知 #$testNotifSeq")
+            .setContentTitle("Meow 测试通知 #$testNotifSeq")
             .setContentText("[$timeStr] 验证 Windows 弹窗提醒、未读状态、远程回复与同步清除功能")
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
@@ -434,9 +434,9 @@ class MainActivity : AppCompatActivity() {
             .build()
 
         nm.notify(notifId, notif)
-        val listenerReady = CrossSyncNotificationListenerService.isBound()
+        val listenerReady = MeowNotificationListenerService.isBound()
         if (!listenerReady && hasNotificationListenerAccess()) {
-            CrossSyncNotificationListenerService.requestBind(this)
+            MeowNotificationListenerService.requestBind(this)
         }
         val hint = if (PocState.lifecycleState.startsWith("ACTIVE") && PocState.notificationsMode != "OFF") {
             if (listenerReady) {
@@ -511,7 +511,7 @@ class MainActivity : AppCompatActivity() {
             "HARDWARE_STANDBY" -> {
                 dotDrawable.setColor(Color.parseColor("#3B82F6"))
                 tvHeroTitle.text = "等待电脑自动唤醒"
-                tvHeroSubtitle.text = "零后台省电待命中 · 打开电脑端 CrossSync 即自动连接"
+                tvHeroSubtitle.text = "零后台省电待命中 · 打开电脑端 Meow 即自动连接"
                 btnHeroAction.text = "立即连接电脑"
             }
             else -> {
@@ -564,7 +564,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val sysFilterStr = if (PocState.ignoreSystemNotifications) " · 已过滤系统通知" else ""
-        val listenerBindStr = if (CrossSyncNotificationListenerService.isBound()) "已就绪" else "等待绑定"
+        val listenerBindStr = if (MeowNotificationListenerService.isBound()) "已就绪" else "等待绑定"
         tvSyncSummary.text = "通知同步：$notifStr（监听:$listenerBindStr）$sysFilterStr\n剪贴板策略：$clipStr"
 
         // 5. 若最新拿到了 PC IP 则同步保存到偏好
@@ -828,7 +828,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (!n.isDismissed && n.canDismiss) {
                             btnRow.addView(makeChip("清理", Color.parseColor("#1E293B"), Color.parseColor("#E2E8F0")) {
-                                CrossSyncNotificationListenerService.dismissNotification(n.notifKey)
+                                MeowNotificationListenerService.dismissNotification(n.notifKey)
                                 Toast.makeText(this, "已清理手机通知并设为已读（记录已保留）", Toast.LENGTH_SHORT).show()
                             })
                         }

@@ -1,4 +1,4 @@
-package dev.poc.crosssync
+package dev.xxxifan.meow
 
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanResult
