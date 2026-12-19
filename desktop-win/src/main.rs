@@ -1,30 +1,34 @@
 mod app_state;
 mod ble;
 mod capabilities;
+mod config;
 mod crypto;
 mod gui;
 mod lan;
 mod protocol;
+mod toast;
+mod tray;
 mod wifi_direct;
 
 use anyhow::Result;
-use app_state::{AppSharedState, ChatItem, NotificationItem, SharedState, UiCommand, now_hms};
+use app_state::{now_hms, AppSharedState, ChatItem, NotificationItem, SharedState, UiCommand};
 use base64::Engine;
 use ble::BleServer;
 use capabilities::LocalCapabilities;
-use crypto::{
-    compute_handshake_mac, sha256_hex, verify_rolling_tag, EphemeralKeyPair,
-};
+use config::AppConfig;
+use crypto::{compute_handshake_mac, sha256_hex, verify_rolling_tag, EphemeralKeyPair};
 use lan::{send_tcp_control, send_tcp_file, start_tcp_server, SharedTcpState, TcpConnState};
 use protocol::{
     build_ble_wake_payload_v2, ControlMessage, HandshakeMessage, DEFAULT_LAN_PORT,
     FRAME_ENC_CONTROL, FRAME_HANDSHAKE,
 };
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tray::TrayController;
 use wifi_direct::WifiDirectManager;
 
 fn host_device_name() -> String {
@@ -77,6 +81,7 @@ async fn route_control(
 fn spawn_backend_engine(
     rt: &tokio::runtime::Runtime,
     shared: SharedState,
+    cmd_tx_for_toast: mpsc::UnboundedSender<UiCommand>,
     cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) -> (SharedTcpState, Arc<Mutex<Option<BleServer>>>, Arc<Mutex<WifiDirectManager>>) {
     let tcp_state: SharedTcpState = Arc::new(AsyncMutex::new(TcpConnState {
@@ -151,30 +156,47 @@ fn spawn_backend_engine(
                     can_reply,
                     can_dismiss,
                 } => {
-                    let mut g = shared_in.lock().unwrap();
-                    g.push_log(format!(
-                        "[通知 <- {}] [{}] {} : {}",
-                        transport, app_name, title, text
-                    ));
-                    if let Some(existing) = g.notifications.iter_mut().find(|n| n.notif_key == notif_key) {
-                        existing.title = title;
-                        existing.text = text;
-                        existing.can_reply = can_reply;
-                        existing.received_time = now_hms();
-                    } else {
-                        g.notifications.insert(
-                            0,
-                            NotificationItem {
-                                notif_key,
-                                package_name,
-                                app_name,
-                                title,
-                                text,
-                                can_reply,
-                                can_dismiss,
-                                reply_draft: String::new(),
-                                received_time: now_hms(),
-                            },
+                    let show_toast = {
+                        let mut g = shared_in.lock().unwrap();
+                        g.push_log(format!(
+                            "[通知 <- {}] [{}] {} : {}",
+                            transport, app_name, title, text
+                        ));
+                        if let Some(existing) =
+                            g.notifications.iter_mut().find(|n| n.notif_key == notif_key)
+                        {
+                            existing.title = title.clone();
+                            existing.text = text.clone();
+                            existing.can_reply = can_reply;
+                            existing.received_time = now_hms();
+                        } else {
+                            g.notifications.insert(
+                                0,
+                                NotificationItem {
+                                    notif_key: notif_key.clone(),
+                                    package_name,
+                                    app_name: app_name.clone(),
+                                    title: title.clone(),
+                                    text: text.clone(),
+                                    can_reply,
+                                    can_dismiss,
+                                    reply_draft: String::new(),
+                                    received_time: now_hms(),
+                                },
+                            );
+                        }
+                        g.config.native_toast_enabled
+                    };
+                    if show_toast {
+                        let tx_cb = cmd_tx_for_toast.clone();
+                        let _ = toast::show_phone_notification_toast(
+                            notif_key,
+                            &app_name,
+                            &title,
+                            &text,
+                            can_reply,
+                            can_dismiss,
+                            tx_cb,
                         );
                     }
                 }
@@ -227,7 +249,14 @@ fn spawn_backend_engine(
                     });
                 }
                 ControlMessage::RequestWifiDirect { reason } => {
-                    // 非同局域网（数据网络 / 不同网关）自动拉起 Wi-Fi Direct Group Owner 并经加密 BLE 下发凭证！
+                    let allow_auto = shared_in.lock().unwrap().config.auto_wifi_direct;
+                    if !allow_auto {
+                        shared_in
+                            .lock()
+                            .unwrap()
+                            .push_log("[Wi-Fi Direct] 已在设置中关闭自动无线直连，跳过拉起热点");
+                        continue;
+                    }
                     shared_in.lock().unwrap().push_log(format!(
                         "[Wi-Fi Direct] 收到手机请求 ({})，自动拉起临时加密热点...",
                         reason
@@ -560,9 +589,14 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let self_test = args.iter().any(|a| a == "--self-test");
 
+    if !self_test {
+        toast::init_toast_aumid();
+    }
+
     let caps = LocalCapabilities::probe();
     let dev_name = host_device_name();
-    let shared: SharedState = Arc::new(Mutex::new(AppSharedState::new(dev_name, caps)));
+    let cfg = AppConfig::load();
+    let shared: SharedState = Arc::new(Mutex::new(AppSharedState::new(dev_name, caps, cfg)));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -570,25 +604,42 @@ fn main() -> Result<()> {
         .build()?;
 
     let (tcp_state, ble_server, wifi_direct) =
-        spawn_backend_engine(&rt, Arc::clone(&shared), cmd_rx);
+        spawn_backend_engine(&rt, Arc::clone(&shared), cmd_tx.clone(), cmd_rx);
 
     if self_test {
         rt.block_on(run_v2_self_test(&shared, &tcp_state, &ble_server, &wifi_direct))?;
         return Ok(());
     }
 
+    let egui_ctx_slot: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
+    let allow_real_exit = Arc::new(AtomicBool::new(false));
+    let _tray = TrayController::start(
+        Arc::clone(&egui_ctx_slot),
+        cmd_tx.clone(),
+        Arc::clone(&allow_real_exit),
+    )
+    .ok();
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 680.0])
+            .with_inner_size([1060.0, 690.0])
             .with_min_inner_size([840.0, 560.0])
-            .with_title("CrossSync — 跨端低功耗加密互联"),
+            .with_title("CrossSync"),
         ..Default::default()
     };
 
     eframe::run_native(
         "CrossSync",
         options,
-        Box::new(move |cc| Ok(Box::new(gui::CrossSyncApp::new(cc, shared, cmd_tx)))),
+        Box::new(move |cc| {
+            *egui_ctx_slot.lock().unwrap() = Some(cc.egui_ctx.clone());
+            Ok(Box::new(gui::CrossSyncApp::new(
+                cc,
+                shared,
+                cmd_tx,
+                allow_real_exit,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("GUI 启动失败: {}", e))
 }

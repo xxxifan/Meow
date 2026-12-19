@@ -1,6 +1,6 @@
 [package]
 name = "cross-sync-win-poc"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -19,7 +19,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
+tray-icon = "0.19"
 windows = { version = "0.58", features = [
+    "Data_Xml_Dom",
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_GenericAttributeProfile",
@@ -28,4 +30,8 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
     "Security_Credentials",
     "Storage_Streams",
+    "UI_Notifications",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
 ] }

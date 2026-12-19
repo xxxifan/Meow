@@ -57,10 +57,12 @@ class SyncSessionService : Service() {
         const val ACTION_STOP_TO_DEEP_OFF = "dev.poc.crosssync.STOP_TO_DEEP_OFF_V2"
         const val ACTION_PUSH_CLIPBOARD = "dev.poc.crosssync.PUSH_CLIPBOARD_V2"
         const val ACTION_SEND_CHAT = "dev.poc.crosssync.SEND_CHAT_V2"
+        const val ACTION_SEND_FILE_URI = "dev.poc.crosssync.SEND_FILE_URI_V2"
 
         const val EXTRA_LAN_IP = "lan_ip"
         const val EXTRA_LAN_PORT = "lan_port"
         const val EXTRA_CHAT_TEXT = "chat_text"
+        const val EXTRA_FILE_URI = "file_uri"
 
         private const val CHANNEL_SESSION = "crosssync_session"
         private const val CHANNEL_MSG = "crosssync_msg"
@@ -139,11 +141,19 @@ class SyncSessionService : Service() {
             ACTION_SEND_CHAT -> {
                 val txt = intent.getStringExtra(EXTRA_CHAT_TEXT)
                 if (!txt.isNullOrBlank()) {
+                    PocState.addChat(true, "本机", txt)
                     enqueueOutboundControl(JSONObject().apply {
                         put("type", "ChatMessage")
                         put("sender", "${Build.MANUFACTURER} ${Build.MODEL}")
                         put("text", txt)
                     })
+                }
+                return START_STICKY
+            }
+            ACTION_SEND_FILE_URI -> {
+                val uriStr = intent.getStringExtra(EXTRA_FILE_URI)
+                if (!uriStr.isNullOrBlank()) {
+                    sendFileFromUri(android.net.Uri.parse(uriStr))
                 }
                 return START_STICKY
             }
@@ -256,6 +266,7 @@ class SyncSessionService : Service() {
                 }
 
                 val session = WakeCrypto.deriveClientSession(kp, nonce, sPub, sNonce)
+                PocState.peerDeviceName = ack.optString("device_name", "Windows PC")
                 applyFeatureConfig(ack.optJSONObject("features"))
 
                 // 切换活跃高速加密连接
@@ -786,6 +797,7 @@ class SyncSessionService : Service() {
                     val sender = obj.optString("sender", "PC")
                     val text = obj.optString("text", "")
                     PocState.log("[$transport] 🔒 加密消息 [$sender]: $text")
+                    PocState.addChat(false, sender, text)
                     showIncomingMessageNotification(sender, text)
                 }
                 "FileOffer" -> {
@@ -823,6 +835,7 @@ class SyncSessionService : Service() {
             val actualHash = WakeCrypto.sha256Hex(inc.file.readBytes())
             val ok = actualHash.equals(inc.expectedSha256, ignoreCase = true)
             PocState.log("[文件] 接收完成: ${inc.fileName} -> ${inc.file.absolutePath} (SHA-256=$ok)")
+            PocState.addChat(false, PocState.peerDeviceName ?: "电脑", "[收到加密文件] ${inc.fileName} (${inc.expectedSize / 1024} KB)")
             showIncomingMessageNotification("CrossSync 文件接收", "${inc.fileName} (${if (ok) "校验通过" else "校验失败"})")
             enqueueOutboundControl(JSONObject().apply {
                 put("type", "FileComplete")
@@ -910,6 +923,65 @@ class SyncSessionService : Service() {
                 put("is_sensitive", false)
             })
             PocState.log("[剪贴板] 🔒 已加密发送当前剪贴板 (${text.length} 字符)")
+        }
+    }
+
+    private fun sendFileFromUri(uri: android.net.Uri) {
+        ioExecutor.execute {
+            if (!tcpConnected.get() || tcpOut == null || tcpE2ee == null) {
+                PocState.log("[文件] 发送失败：当前未建立高速加密通道（局域网或无线直连）")
+                return@execute
+            }
+            runCatching {
+                var fileName = "file_${System.currentTimeMillis()}"
+                contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val n = c.getString(0)
+                        if (!n.isNullOrBlank()) fileName = n
+                    }
+                }
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("无法读取所选文件")
+                val hash = WakeCrypto.sha256Hex(bytes)
+                val transferId = "android-${System.currentTimeMillis()}"
+
+                val offer = JSONObject().apply {
+                    put("type", "FileOffer")
+                    put("transfer_id", transferId)
+                    put("file_name", fileName)
+                    put("total_size", bytes.size.toLong())
+                    put("sha256", hash)
+                }
+                enqueueOutboundControl(offer)
+
+                val idBytes = transferId.toByteArray(Charsets.UTF_8)
+                val out = tcpOut ?: throw IllegalStateException("连接已断开")
+                val sess = tcpE2ee ?: throw IllegalStateException("加密会话无效")
+
+                tcpWriteExecutor.execute {
+                    runCatching {
+                        var offset = 0
+                        val chunkSize = 32 * 1024
+                        while (offset < bytes.size) {
+                            val len = (bytes.size - offset).coerceAtMost(chunkSize)
+                            val body = ByteArray(2 + idBytes.size + len)
+                            body[0] = ((idBytes.size shr 8) and 0xFF).toByte()
+                            body[1] = (idBytes.size and 0xFF).toByte()
+                            System.arraycopy(idBytes, 0, body, 2, idBytes.size)
+                            System.arraycopy(bytes, offset, body, 2 + idBytes.size, len)
+                            val (seq, ct) = sess.encrypt(body)
+                            writeTcpFrame(out, WakeCrypto.FRAME_ENC_FILE_CHUNK, seq, ct)
+                            offset += len
+                        }
+                        PocState.log("[文件] 🔒 已加密发送 $fileName (${bytes.size} bytes)")
+                        PocState.addChat(true, "本机", "[已发送文件] $fileName (${bytes.size / 1024} KB)")
+                    }.onFailure {
+                        PocState.log("[文件] 分块发送失败: ${it.message}")
+                    }
+                }
+            }.onFailure {
+                PocState.log("[文件] 读取/发送异常: ${it.message}")
+            }
         }
     }
 

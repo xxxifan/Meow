@@ -363,10 +363,23 @@ async fn handle_tcp_client(
                             .unwrap_or_default();
                         let ok = actual_hash.eq_ignore_ascii_case(&inc.expected_sha256);
                         let saved_str = inc.path.to_string_lossy().to_string();
-                        shared.lock().unwrap().push_log(format!(
+                        let mut g = shared.lock().unwrap();
+                        g.push_log(format!(
                             "[文件] 接收完成: {} -> {} (SHA-256 校验={})",
                             inc.file_name, saved_str, ok
                         ));
+                        g.chats.push(crate::app_state::ChatItem {
+                            from_pc: false,
+                            sender: device_name.clone(),
+                            text: format!(
+                                "[收到加密文件] {} ({:.1} KB) {}",
+                                inc.file_name,
+                                inc.expected_size as f64 / 1024.0,
+                                if ok { "· 已保存" } else { "· 校验异常" }
+                            ),
+                            time: crate::app_state::now_hms(),
+                        });
+                        drop(g);
                         let _ = out_tx.send(OutboundTcpPacket::Control(
                             ControlMessage::FileComplete {
                                 transfer_id: tid,

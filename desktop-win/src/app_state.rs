@@ -1,4 +1,5 @@
 use crate::capabilities::LocalCapabilities;
+use crate::config::AppConfig;
 use crate::protocol::FeatureConfig;
 use crate::wifi_direct::WifiDirectInfo;
 use std::collections::VecDeque;
@@ -40,7 +41,9 @@ pub enum UiCommand {
     SendFile(PathBuf),
     ReplyNotification { notif_key: String, reply_text: String },
     DismissNotification(String),
+    #[allow(dead_code)]
     StartWifiDirect,
+    #[allow(dead_code)]
     StopWifiDirect,
     Shutdown,
 }
@@ -63,10 +66,11 @@ pub struct AppSharedState {
     pub logs: VecDeque<String>,
     pub download_dir: PathBuf,
     pub pending_deep_off: bool,
+    pub config: AppConfig,
 }
 
 impl AppSharedState {
-    pub fn new(device_name: String, capabilities: LocalCapabilities) -> Self {
+    pub fn new(device_name: String, capabilities: LocalCapabilities, config: AppConfig) -> Self {
         let download_dir = PathBuf::from(r"E:\Gemini\Project\CrossSyncPoC\downloads");
         let _ = std::fs::create_dir_all(&download_dir);
         Self {
@@ -74,7 +78,7 @@ impl AppSharedState {
             capabilities,
             wake_beacon_active: false,
             rolling_tag_hex: String::new(),
-            phone_state: "等待连接 / L1 待命".to_string(),
+            phone_state: "待机中".to_string(),
             active_transport: "NONE".to_string(),
             peer_name: None,
             peer_addr: None,
@@ -87,6 +91,7 @@ impl AppSharedState {
             logs: VecDeque::with_capacity(200),
             download_dir,
             pending_deep_off: false,
+            config,
         }
     }
 

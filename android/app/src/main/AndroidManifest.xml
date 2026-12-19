@@ -34,9 +34,9 @@
 
     <application
         android:allowBackup="false"
-        android:label="CrossSync PoC"
+        android:label="CrossSync"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.DayNight.DarkActionBar">
+        android:theme="@style/Theme.CrossSync">
 
         <activity
             android:name=".MainActivity"
@@ -59,7 +59,7 @@
         <service
             android:name=".CrossSyncNotificationListenerService"
             android:exported="true"
-            android:label="CrossSync PoC 通知同步"
+            android:label="CrossSync 通知同步"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />

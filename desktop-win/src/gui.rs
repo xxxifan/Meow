@@ -1,19 +1,14 @@
 use crate::app_state::{now_hms, ChatItem, SharedState, UiCommand};
 use eframe::egui;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(PartialEq, Copy, Clone)]
-enum Tab {
+enum NavPage {
     Notifications,
     Messages,
-    Logs,
-}
-
-#[derive(PartialEq, Copy, Clone)]
-enum LogFilter {
-    All,
-    Transport,
-    Business,
+    Settings,
 }
 
 struct ThemePalette {
@@ -79,13 +74,13 @@ impl ThemePalette {
 pub struct CrossSyncApp {
     shared: SharedState,
     cmd_tx: UnboundedSender<UiCommand>,
-    active_tab: Tab,
-    dark_mode: bool,
+    allow_real_exit: Arc<AtomicBool>,
+    active_page: NavPage,
     chat_input: String,
     notif_search: String,
-    log_filter: LogFilter,
     notif_enabled: bool,
     clipboard_mode: String,
+    show_advanced_logs: bool,
     toast_msg: Option<(String, std::time::Instant)>,
 }
 
@@ -94,28 +89,33 @@ impl CrossSyncApp {
         cc: &eframe::CreationContext<'_>,
         shared: SharedState,
         cmd_tx: UnboundedSender<UiCommand>,
+        allow_real_exit: Arc<AtomicBool>,
     ) -> Self {
         install_chinese_fonts(&cc.egui_ctx);
-        apply_theme(&cc.egui_ctx, true);
 
-        let (notif_enabled, clipboard_mode) = {
+        let (dark_mode, manual_scale, notif_enabled, clipboard_mode) = {
             let g = shared.lock().unwrap();
             (
+                g.config.dark_mode,
+                g.config.manual_scale,
                 g.features.notifications_mode != "OFF",
                 g.features.clipboard_mode.clone(),
             )
         };
 
+        apply_theme(&cc.egui_ctx, dark_mode);
+        apply_dpi_scale(&cc.egui_ctx, manual_scale);
+
         Self {
             shared,
             cmd_tx,
-            active_tab: Tab::Notifications,
-            dark_mode: true,
+            allow_real_exit,
+            active_page: NavPage::Notifications,
             chat_input: String::new(),
             notif_search: String::new(),
-            log_filter: LogFilter::All,
             notif_enabled,
             clipboard_mode,
+            show_advanced_logs: false,
             toast_msg: None,
         }
     }
@@ -151,6 +151,20 @@ fn install_chinese_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+fn apply_dpi_scale(ctx: &egui::Context, manual_scale: Option<f32>) {
+    match manual_scale {
+        None => {
+            // 跟随系统 DPI（egui 默认 zoom_factor=1.0 时自动乘以 native_pixels_per_point）
+            ctx.set_zoom_factor(1.0_f32);
+        }
+        Some(target_scale) => {
+            let native = ctx.native_pixels_per_point().unwrap_or(1.0_f32).max(0.5_f32);
+            let zoom = (target_scale / native).clamp(0.5_f32, 3.0_f32);
+            ctx.set_zoom_factor(zoom);
+        }
+    }
 }
 
 fn apply_theme(ctx: &egui::Context, dark: bool) {
@@ -195,7 +209,13 @@ fn card_frame(p: &ThemePalette) -> egui::Frame {
         .inner_margin(egui::Margin::same(14.0))
 }
 
-fn pill_badge(ui: &mut egui::Ui, dot_color: Option<egui::Color32>, bg: egui::Color32, fg: egui::Color32, text: &str) {
+fn pill_badge(
+    ui: &mut egui::Ui,
+    dot_color: Option<egui::Color32>,
+    bg: egui::Color32,
+    fg: egui::Color32,
+    text: &str,
+) {
     egui::Frame::none()
         .fill(bg)
         .rounding(egui::Rounding::same(99.0))
@@ -204,7 +224,8 @@ fn pill_badge(ui: &mut egui::Ui, dot_color: Option<egui::Color32>, bg: egui::Col
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if let Some(c) = dot_color {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter().circle_filled(rect.center(), 4.0, c);
                 }
                 ui.label(egui::RichText::new(text).color(fg).size(12.0).strong());
@@ -239,7 +260,9 @@ fn avatar_color(name: &str) -> egui::Color32 {
         egui::Color32::from_rgb(236, 72, 153),
         egui::Color32::from_rgb(6, 182, 212),
     ];
-    let hash = name.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize));
+    let hash = name
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_add(b as usize));
     palette[hash % palette.len()]
 }
 
@@ -250,13 +273,30 @@ impl eframe::App for CrossSyncApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(std::time::Duration::from_millis(160));
-        let p = if self.dark_mode {
+
+        // 拦截关闭窗口：若开启了最小化到托盘且不是从托盘选“退出”，则隐藏到托盘继续收通知
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let minimize = self.shared.lock().unwrap().config.minimize_to_tray;
+            if minimize && !self.allow_real_exit.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                return;
+            }
+        }
+
+        let (dark_mode, manual_scale) = {
+            let g = self.shared.lock().unwrap();
+            (g.config.dark_mode, g.config.manual_scale)
+        };
+        apply_dpi_scale(ctx, manual_scale);
+
+        let p = if dark_mode {
             ThemePalette::dark()
         } else {
             ThemePalette::light()
         };
 
-        // 处理全窗口拖放文件加密发送
+        // 全窗口拖放文件加密发送
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
             for f in dropped {
@@ -267,13 +307,13 @@ impl eframe::App for CrossSyncApp {
                         .unwrap_or("文件")
                         .to_string();
                     let _ = self.cmd_tx.send(UiCommand::SendFile(path));
-                    self.show_toast(format!("已加入加密发送队列: {}", fname));
-                    self.active_tab = Tab::Messages;
+                    self.show_toast(format!("正在加密发送: {}", fname));
+                    self.active_page = NavPage::Messages;
                 }
             }
         }
 
-        // 顶部 Header Bar
+        // 顶部状态栏
         egui::TopBottomPanel::top("header_bar")
             .frame(
                 egui::Frame::none()
@@ -294,7 +334,6 @@ impl eframe::App for CrossSyncApp {
                 };
 
                 ui.horizontal(|ui| {
-                    // 矢量品牌徽标
                     let (logo_rect, _) =
                         ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
                     ui.painter()
@@ -316,52 +355,46 @@ impl eframe::App for CrossSyncApp {
                                 .color(p.text_primary),
                         );
                         ui.label(
-                            egui::RichText::new("低功耗 · 零服务器 · 端到端加密")
+                            egui::RichText::new("跨端低功耗加密互联")
                                 .size(11.0)
                                 .color(p.text_muted),
                         );
                     });
 
-                    ui.add_space(16.0);
+                    ui.add_space(14.0);
 
-                    // 状态胶囊
                     let (dot, bg, fg, label) = match transport.as_str() {
                         "LAN" => (
                             p.success,
                             egui::Color32::from_rgba_unmultiplied(34, 197, 94, 30),
                             p.success,
-                            "已连接 · 局域网高速",
+                            "已连接 · 局域网",
                         ),
                         "WIFI_DIRECT" => (
                             p.info,
                             egui::Color32::from_rgba_unmultiplied(56, 189, 248, 30),
                             p.info,
-                            "已连接 · Wi-Fi Direct",
+                            "已连接 · 无线直连",
                         ),
                         "BLE" => (
                             p.warning,
                             egui::Color32::from_rgba_unmultiplied(245, 158, 11, 30),
                             p.warning,
-                            "已连接 · BLE 低功耗",
+                            "已连接 · 低功耗蓝牙",
                         ),
                         _ if pending_deep_off => (
                             p.danger,
                             egui::Color32::from_rgba_unmultiplied(239, 68, 68, 30),
                             p.danger,
-                            "正在唤醒以彻底关闭 L2...",
+                            "正在停止手机后台待机...",
                         ),
                         _ if wake_active => (
                             p.accent,
                             p.accent_soft,
                             p.accent,
-                            "BLE 唤醒广播中",
+                            "正在等待手机上线",
                         ),
-                        _ => (
-                            p.text_muted,
-                            p.bg_card,
-                            p.text_muted,
-                            "已休眠 / 待机",
-                        ),
+                        _ => (p.text_muted, p.bg_card, p.text_muted, "已暂停连接"),
                     };
                     pill_badge(ui, Some(dot), bg, fg, label);
 
@@ -371,7 +404,7 @@ impl eframe::App for CrossSyncApp {
                             None,
                             egui::Color32::from_rgba_unmultiplied(34, 197, 94, 24),
                             p.success,
-                            "E2EE · AES-256-GCM",
+                            "端到端加密",
                         );
                     }
 
@@ -380,10 +413,22 @@ impl eframe::App for CrossSyncApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_label = if self.dark_mode { "浅色模式" } else { "深色模式" };
+                        if ui
+                            .button("隐藏到托盘")
+                            .on_hover_text("后台常驻托盘，手机来通知时仍在右下角弹窗提醒")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+                        let theme_label = if dark_mode { "浅色" } else { "深色" };
                         if ui.button(theme_label).clicked() {
-                            self.dark_mode = !self.dark_mode;
-                            apply_theme(ctx, self.dark_mode);
+                            let new_dark = !dark_mode;
+                            {
+                                let mut g = self.shared.lock().unwrap();
+                                g.config.dark_mode = new_dark;
+                                g.config.save();
+                            }
+                            apply_theme(ctx, new_dark);
                         }
                         if let Some((msg, ts)) = &self.toast_msg {
                             if ts.elapsed().as_secs() < 4 {
@@ -394,10 +439,10 @@ impl eframe::App for CrossSyncApp {
                 });
             });
 
-        // 左侧控制栏
+        // 左侧产品导航栏
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(276.0)
+            .exact_width(260.0)
             .frame(
                 egui::Frame::none()
                     .fill(p.bg_sidebar)
@@ -410,18 +455,20 @@ impl eframe::App for CrossSyncApp {
                 });
             });
 
-        // 右侧主工作区
+        // 主内容区
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(p.bg_app)
-                    .inner_margin(egui::Margin::same(16.0)),
+                    .inner_margin(egui::Margin::same(18.0)),
             )
-            .show(ctx, |ui| {
-                self.render_main_area(ui, &p);
+            .show(ctx, |ui| match self.active_page {
+                NavPage::Notifications => self.render_notifications(ui, &p),
+                NavPage::Messages => self.render_messages(ui, &p),
+                NavPage::Settings => self.render_settings(ui, ctx, &p),
             });
 
-        // 拖放文件悬停遮罩提示
+        // 拖放文件悬停遮罩
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if hovering_files {
             let screen = ctx.screen_rect();
@@ -434,16 +481,15 @@ impl eframe::App for CrossSyncApp {
                 0.0,
                 egui::Color32::from_rgba_unmultiplied(15, 23, 42, 195),
             );
-            let box_rect = screen.shrink(48.0);
             painter.rect_stroke(
-                box_rect,
+                screen.shrink(48.0),
                 egui::Rounding::same(16.0),
                 egui::Stroke::new(2.5_f32, p.accent),
             );
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "松开鼠标，立即通过 AES-256-GCM 加密发送到手机",
+                "松开鼠标，加密发送文件至手机",
                 egui::FontId::proportional(20.0),
                 egui::Color32::WHITE,
             );
@@ -453,116 +499,149 @@ impl eframe::App for CrossSyncApp {
 
 impl CrossSyncApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        let (connected, wake_active, caps, wd_info, tag_hex, last_clip) = {
+        let (connected, wake_active, peer_name, notif_count, chat_count, last_clip) = {
             let g = self.shared.lock().unwrap();
             (
                 g.active_transport != "NONE",
                 g.wake_beacon_active,
-                g.capabilities.clone(),
-                g.wifi_direct.clone(),
-                g.rolling_tag_hex.clone(),
+                g.peer_name.clone(),
+                g.notifications.len(),
+                g.chats.len(),
                 g.last_clipboard_from_phone.clone(),
             )
         };
 
-        // 卡片 1：按需后台控制
+        // 1. 设备连接主控卡（无开发术语）
         card_frame(p).show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("按需后台控制")
-                    .size(13.5)
-                    .strong()
-                    .color(p.text_primary),
-            );
-            ui.label(
-                egui::RichText::new("工作时开启唤醒，离开时一键零后台休眠")
-                    .size(11.0)
-                    .color(p.text_muted),
-            );
-            ui.add_space(8.0);
-
-            let primary_label = if connected {
-                "手机已在线（点击刷新广播）"
+            ui.horizontal(|ui| {
+                let (dot_r, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                let dot_c = if connected {
+                    p.success
+                } else if wake_active {
+                    p.accent
+                } else {
+                    p.text_muted
+                };
+                ui.painter().circle_filled(dot_r.center(), 5.0, dot_c);
+                ui.label(
+                    egui::RichText::new(peer_name.as_deref().unwrap_or("我的 Android 手机"))
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+            });
+            ui.add_space(2.0);
+            let sub = if connected {
+                "实时同步中 · 退出或暂停即自动省电"
             } else if wake_active {
-                "唤醒广播运行中（点击刷新）"
+                "正在自动唤醒附近手机..."
             } else {
-                "开启唤醒 · 激活手机后台"
+                "连接已暂停，手机处于零驻留待机"
             };
-            let primary_btn = egui::Button::new(
-                egui::RichText::new(primary_label)
-                    .color(egui::Color32::WHITE)
-                    .strong(),
-            )
-            .fill(if connected { p.success } else { p.accent })
-            .rounding(egui::Rounding::same(8.0));
+            ui.label(egui::RichText::new(sub).size(11.0).color(p.text_muted));
+            ui.add_space(10.0);
 
-            if ui
-                .add_sized([ui.available_width(), 36.0], primary_btn)
-                .clicked()
-            {
-                let _ = self.cmd_tx.send(UiCommand::StartWake);
-                self.show_toast("已启动 BLE v2 滚动唤醒广播");
-            }
-
-            ui.add_space(6.0);
-            ui.columns(2, |cols| {
-                let w = cols[0].available_width();
-                let sleep_btn = egui::Button::new(
-                    egui::RichText::new("休眠 L1").color(p.warning).strong(),
+            if connected || wake_active {
+                let pause_btn = egui::Button::new(
+                    egui::RichText::new("暂停连接（手机自动省电）")
+                        .color(p.text_primary)
+                        .strong(),
                 )
                 .fill(p.bg_card_subtle)
-                .stroke(egui::Stroke::new(1.0_f32, p.border));
-                if cols[0]
-                    .add_sized([w, 32.0], sleep_btn)
-                    .on_hover_text("停止前台服务并解绑通知监听，保留芯片级 BLE 硬件待命")
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .rounding(egui::Rounding::same(8.0));
+                if ui
+                    .add_sized([ui.available_width(), 34.0], pause_btn)
                     .clicked()
                 {
                     let _ = self.cmd_tx.send(UiCommand::SleepPhone);
-                    self.show_toast("已下发 L1 休眠指令");
+                    self.show_toast("已暂停连接，手机已退回省电待机");
                 }
-
-                let w2 = cols[1].available_width();
-                let stop_btn = egui::Button::new(
-                    egui::RichText::new("彻底关闭 L2").color(p.danger).strong(),
+            } else {
+                let conn_btn = egui::Button::new(
+                    egui::RichText::new("连接手机")
+                        .color(egui::Color32::WHITE)
+                        .strong(),
                 )
-                .fill(p.bg_card_subtle)
-                .stroke(egui::Stroke::new(1.0_f32, p.border));
-                if cols[1]
-                    .add_sized([w2, 32.0], stop_btn)
-                    .on_hover_text("彻底注销手机所有监听（若当前在 L1，会自动短暂唤醒后关闭）")
+                .fill(p.accent)
+                .rounding(egui::Rounding::same(8.0));
+                if ui
+                    .add_sized([ui.available_width(), 36.0], conn_btn)
                     .clicked()
                 {
-                    let _ = self.cmd_tx.send(UiCommand::StopPhone);
-                    self.show_toast("已触发 L2 彻底关闭");
+                    let _ = self.cmd_tx.send(UiCommand::StartWake);
+                    self.show_toast("正在自动唤醒并连接手机...");
                 }
-            });
+            }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
-        // 卡片 2：按需能力开关
+        // 2. 主导航菜单
+        let nav_item = |ui: &mut egui::Ui, active: bool, title: &str, badge: Option<usize>| {
+            let label = match badge {
+                Some(n) if n > 0 => format!("{}  ({})", title, n),
+                _ => title.to_string(),
+            };
+            let btn = egui::Button::new(
+                egui::RichText::new(label)
+                    .size(13.5)
+                    .strong()
+                    .color(if active {
+                        egui::Color32::WHITE
+                    } else {
+                        p.text_primary
+                    }),
+            )
+            .fill(if active { p.accent } else { egui::Color32::TRANSPARENT })
+            .stroke(egui::Stroke::NONE)
+            .rounding(egui::Rounding::same(8.0));
+            ui.add_sized([ui.available_width(), 36.0], btn)
+        };
+
+        if nav_item(
+            ui,
+            self.active_page == NavPage::Notifications,
+            "手机通知",
+            Some(notif_count),
+        )
+        .clicked()
+        {
+            self.active_page = NavPage::Notifications;
+        }
+        if nav_item(
+            ui,
+            self.active_page == NavPage::Messages,
+            "消息与文件",
+            Some(chat_count),
+        )
+        .clicked()
+        {
+            self.active_page = NavPage::Messages;
+        }
+        if nav_item(ui, self.active_page == NavPage::Settings, "偏好设置", None).clicked() {
+            self.active_page = NavPage::Settings;
+        }
+
+        ui.add_space(14.0);
+
+        // 3. 快捷同步控制卡
         card_frame(p).show(ui, |ui| {
             ui.label(
-                egui::RichText::new("按需功能开关")
-                    .size(13.5)
+                egui::RichText::new("快捷同步")
+                    .size(13.0)
                     .strong()
                     .color(p.text_primary),
             );
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        egui::RichText::new("手机通知同步")
-                            .size(13.0)
-                            .color(p.text_primary),
-                    );
-                    ui.label(
-                        egui::RichText::new("关闭即解绑手机通知服务")
-                            .size(10.5)
-                            .color(p.text_muted),
-                    );
-                });
+                ui.label(
+                    egui::RichText::new("同步手机通知")
+                        .size(12.5)
+                        .color(p.text_primary),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if toggle_switch(ui, &mut self.notif_enabled, p).changed() {
                         let mut feat = self.shared.lock().unwrap().features.clone();
@@ -573,9 +652,9 @@ impl CrossSyncApp {
                         };
                         let _ = self.cmd_tx.send(UiCommand::UpdateFeatures(feat));
                         self.show_toast(if self.notif_enabled {
-                            "已开启手机通知同步"
+                            "已开启通知同步"
                         } else {
-                            "已关闭并解绑手机通知同步"
+                            "已暂停手机通知同步"
                         });
                     }
                 });
@@ -586,19 +665,18 @@ impl CrossSyncApp {
             ui.add_space(6.0);
 
             ui.label(
-                egui::RichText::new("剪贴板同步模式")
+                egui::RichText::new("剪贴板同步")
                     .size(12.5)
                     .color(p.text_primary),
             );
             ui.add_space(4.0);
-
-            let modes = [("OFF", "关闭"), ("ON_DEMAND", "按需"), ("AUTO_SESSION", "自动 30m")];
+            let modes = [("OFF", "关闭"), ("ON_DEMAND", "按需"), ("AUTO_SESSION", "自动")];
             ui.columns(3, |cols| {
                 for (i, (val, label)) in modes.iter().enumerate() {
                     let selected = self.clipboard_mode == *val;
                     let btn = egui::Button::new(
                         egui::RichText::new(*label)
-                            .size(12.0)
+                            .size(11.5)
                             .color(if selected {
                                 egui::Color32::WHITE
                             } else {
@@ -609,7 +687,7 @@ impl CrossSyncApp {
                     .fill(if selected { p.accent } else { p.bg_card_subtle })
                     .rounding(egui::Rounding::same(6.0));
                     if cols[i]
-                        .add_sized([cols[i].available_width(), 28.0], btn)
+                        .add_sized([cols[i].available_width(), 27.0], btn)
                         .clicked()
                         && !selected
                     {
@@ -618,7 +696,7 @@ impl CrossSyncApp {
                         feat.clipboard_mode = self.clipboard_mode.clone();
                         feat.clipboard_lease_sec = if *val == "AUTO_SESSION" { 1800 } else { 0 };
                         let _ = self.cmd_tx.send(UiCommand::UpdateFeatures(feat));
-                        self.show_toast(format!("剪贴板已切换为: {}", label));
+                        self.show_toast(format!("剪贴板模式: {}", label));
                     }
                 }
             });
@@ -627,24 +705,24 @@ impl CrossSyncApp {
             ui.columns(2, |cols| {
                 let w = cols[0].available_width();
                 if cols[0]
-                    .add_sized([w, 30.0], egui::Button::new("拉取手机"))
+                    .add_sized([w, 29.0], egui::Button::new("拉取手机"))
                     .clicked()
                 {
                     let _ = self.cmd_tx.send(UiCommand::PullClipboard);
-                    self.show_toast("已请求拉取手机剪贴板");
+                    self.show_toast("正在拉取手机剪贴板...");
                 }
                 let w2 = cols[1].available_width();
                 if cols[1]
-                    .add_sized([w2, 30.0], egui::Button::new("推送电脑"))
+                    .add_sized([w2, 29.0], egui::Button::new("推送电脑"))
                     .clicked()
                 {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         if let Ok(txt) = cb.get_text() {
                             if !txt.is_empty() {
                                 let _ = self.cmd_tx.send(UiCommand::PushClipboard(txt));
-                                self.show_toast("已加密推送电脑剪贴板");
+                                self.show_toast("已同步到手机剪贴板");
                             } else {
-                                self.show_toast("电脑剪贴板当前为空");
+                                self.show_toast("电脑剪贴板为空");
                             }
                         }
                     }
@@ -658,200 +736,51 @@ impl CrossSyncApp {
                     .rounding(egui::Rounding::same(6.0))
                     .inner_margin(egui::Margin::same(8.0))
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("最近从手机同步:")
-                                .size(10.5)
-                                .color(p.text_muted),
-                        );
-                        let preview: String = last_clip.chars().take(48).collect();
-                        let suffix = if last_clip.chars().count() > 48 { "..." } else { "" };
+                        let preview: String = last_clip.chars().take(42).collect();
+                        let suffix = if last_clip.chars().count() > 42 {
+                            "..."
+                        } else {
+                            ""
+                        };
                         ui.label(
                             egui::RichText::new(format!("{}{}", preview, suffix))
-                                .size(11.5)
-                                .color(p.text_primary),
+                                .size(11.0)
+                                .color(p.text_muted),
                         )
                         .on_hover_text(&last_clip);
                     });
             }
         });
-
-        ui.add_space(10.0);
-
-        // 卡片 3：无线链路与 Wi-Fi Direct
-        card_frame(p).show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("自适应传输协议")
-                    .size(13.5)
-                    .strong()
-                    .color(p.text_primary),
-            )
-            .on_hover_text(caps.summary_line());
-            ui.add_space(6.0);
-
-            ui.horizontal_wrapped(|ui| {
-                let cap_pill = |ui: &mut egui::Ui, ok: bool, name: &str| {
-                    pill_badge(
-                        ui,
-                        Some(if ok { p.success } else { p.text_muted }),
-                        p.bg_card_subtle,
-                        if ok { p.text_primary } else { p.text_muted },
-                        name,
-                    );
-                };
-                cap_pill(ui, caps.lan_ip.is_some(), "LAN");
-                cap_pill(ui, caps.ble_peripheral, "BLE 5");
-                cap_pill(ui, caps.wifi_direct, "Direct");
-                cap_pill(ui, caps.wifi_aware, "Aware");
-            });
-
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "本机 IP: {}  |  Tag: {}",
-                    caps.lan_ip.as_deref().unwrap_or("无"),
-                    if tag_hex.is_empty() {
-                        "-"
-                    } else {
-                        &tag_hex[..tag_hex.len().min(8)]
-                    }
-                ))
-                .size(11.0)
-                .color(p.text_muted),
-            );
-
-            ui.add_space(6.0);
-            if let Some(info) = wd_info {
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgba_unmultiplied(56, 189, 248, 22))
-                    .stroke(egui::Stroke::new(1.0_f32, p.info))
-                    .rounding(egui::Rounding::same(8.0))
-                    .inner_margin(egui::Margin::same(8.0))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("Wi-Fi Direct 热点活跃中")
-                                .size(12.0)
-                                .strong()
-                                .color(p.info),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("SSID: {}", info.ssid))
-                                .size(11.0)
-                                .color(p.text_primary),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("网关: {}:45890", info.host_ip))
-                                .size(11.0)
-                                .color(p.text_muted),
-                        );
-                    });
-                ui.add_space(6.0);
-                if ui
-                    .add_sized([ui.available_width(), 28.0], egui::Button::new("关闭 Wi-Fi Direct"))
-                    .clicked()
-                {
-                    let _ = self.cmd_tx.send(UiCommand::StopWifiDirect);
-                    self.show_toast("已关闭 Wi-Fi Direct 热点");
-                }
-            } else {
-                ui.label(
-                    egui::RichText::new("非同局域网/移动数据时默认自动开启")
-                        .size(10.5)
-                        .color(p.text_muted),
-                );
-                ui.add_space(4.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new("手动开启 Wi-Fi Direct 热点"),
-                    )
-                    .clicked()
-                {
-                    let _ = self.cmd_tx.send(UiCommand::StartWifiDirect);
-                    self.show_toast("正在拉起 Wi-Fi Direct 临时热点...");
-                }
-            }
-        });
-    }
-
-    fn render_main_area(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        let notif_count = self.shared.lock().unwrap().notifications.len();
-        let chat_count = self.shared.lock().unwrap().chats.len();
-
-        // 顶部现代标签导航栏
-        ui.horizontal(|ui| {
-            let tab_btn = |ui: &mut egui::Ui, active: bool, text: String| {
-                let btn = egui::Button::new(
-                    egui::RichText::new(text)
-                        .size(13.5)
-                        .strong()
-                        .color(if active {
-                            egui::Color32::WHITE
-                        } else {
-                            p.text_muted
-                        }),
-                )
-                .fill(if active { p.accent } else { p.bg_card })
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    if active { p.accent } else { p.border },
-                ))
-                .rounding(egui::Rounding::same(8.0));
-                ui.add_sized([140.0, 34.0], btn)
-            };
-
-            if tab_btn(
-                ui,
-                self.active_tab == Tab::Notifications,
-                format!("通知中心 ({})", notif_count),
-            )
-            .clicked()
-            {
-                self.active_tab = Tab::Notifications;
-            }
-            if tab_btn(
-                ui,
-                self.active_tab == Tab::Messages,
-                format!("消息与文件 ({})", chat_count),
-            )
-            .clicked()
-            {
-                self.active_tab = Tab::Messages;
-            }
-            if tab_btn(ui, self.active_tab == Tab::Logs, "诊断日志".to_string()).clicked() {
-                self.active_tab = Tab::Logs;
-            }
-        });
-
-        ui.add_space(12.0);
-
-        match self.active_tab {
-            Tab::Notifications => self.render_notifications(ui, p),
-            Tab::Messages => self.render_messages(ui, p),
-            Tab::Logs => self.render_logs(ui, p),
-        }
     }
 
     fn render_notifications(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         ui.horizontal(|ui| {
+            ui.heading(
+                egui::RichText::new("手机通知")
+                    .size(18.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.add_space(12.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.notif_search)
-                    .hint_text("搜索应用、标题或正文...")
-                    .desired_width(240.0),
+                    .hint_text("搜索应用或内容...")
+                    .desired_width(220.0),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(egui::RichText::new("清除全部通知").color(p.danger))
+                    .button(egui::RichText::new("全部清除").color(p.danger))
                     .clicked()
                 {
                     let _ = self
                         .cmd_tx
                         .send(UiCommand::DismissNotification("*".to_string()));
                     self.shared.lock().unwrap().notifications.clear();
-                    self.show_toast("已发送清除全部通知指令");
+                    self.show_toast("已清除全部通知");
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let mut actions: Vec<UiCommand> = Vec::new();
         let mut remove_keys: Vec<String> = Vec::new();
@@ -871,10 +800,10 @@ impl CrossSyncApp {
                 .count();
 
             if visible_count == 0 {
-                ui.add_space(80.0);
+                ui.add_space(90.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("暂无活跃通知")
+                        egui::RichText::new("暂无新通知")
                             .size(16.0)
                             .strong()
                             .color(p.text_muted),
@@ -882,7 +811,7 @@ impl CrossSyncApp {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "手机收到新通知后将经 AES-256-GCM 实时推送至此处，支持直接回复与清除",
+                            "手机收到通知后会实时加密同步至此，最小化到托盘时也会在右下角弹窗提醒",
                         )
                         .size(12.0)
                         .color(p.text_muted),
@@ -902,7 +831,6 @@ impl CrossSyncApp {
 
                 card_frame(p).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        // 应用首字彩色圆标
                         let (av_rect, _) =
                             ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
                         ui.painter()
@@ -944,7 +872,9 @@ impl CrossSyncApp {
                                 && ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("清除").size(11.5).color(p.text_muted),
+                                            egui::RichText::new("清除")
+                                                .size(11.5)
+                                                .color(p.text_muted),
                                         )
                                         .fill(p.bg_card_subtle),
                                     )
@@ -970,7 +900,7 @@ impl CrossSyncApp {
                         ui.horizontal(|ui| {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut item.reply_draft)
-                                    .hint_text("输入回复内容，回车直接发送至手机原应用...")
+                                    .hint_text("输入回复内容，回车直接发送到手机...")
                                     .desired_width(ui.available_width() - 78.0),
                             );
                             let enter =
@@ -1002,7 +932,7 @@ impl CrossSyncApp {
 
         for act in actions {
             if matches!(act, UiCommand::ReplyNotification { .. }) {
-                self.show_toast("已加密发送回复");
+                self.show_toast("回复已加密发送");
             }
             let _ = self.cmd_tx.send(act);
         }
@@ -1012,18 +942,19 @@ impl CrossSyncApp {
         let download_dir = self.shared.lock().unwrap().download_dir.clone();
 
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("支持将任意图片或文件直接拖入窗口加密发送")
-                    .size(12.0)
-                    .color(p.text_muted),
+            ui.heading(
+                egui::RichText::new("消息与文件")
+                    .size(18.0)
+                    .strong()
+                    .color(p.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("打开接收目录").clicked() {
+                if ui.button("打开接收文件夹").clicked() {
                     let _ = std::process::Command::new("explorer")
                         .arg(&download_dir)
                         .spawn();
                 }
-                if ui.button("选择文件发送").clicked() {
+                if ui.button("发送图片 / 文件").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
                         let fname = path
                             .file_name()
@@ -1037,9 +968,8 @@ impl CrossSyncApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
-        // 对话消息流卡片区域
         let avail_h = (ui.available_height() - 62.0).max(160.0);
         egui::Frame::none()
             .fill(p.bg_card_subtle)
@@ -1054,18 +984,21 @@ impl CrossSyncApp {
                     .show(ui, |ui| {
                         let g = self.shared.lock().unwrap();
                         if g.chats.is_empty() {
-                            ui.add_space(60.0);
+                            ui.add_space(70.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    egui::RichText::new("暂无互传消息")
-                                        .size(15.0)
+                                    egui::RichText::new("开始跨端互传")
+                                        .size(15.5)
                                         .strong()
                                         .color(p.text_muted),
                                 );
+                                ui.add_space(4.0);
                                 ui.label(
-                                    egui::RichText::new("在下方输入文字，或直接拖入图片/文件开始加密互传")
-                                        .size(12.0)
-                                        .color(p.text_muted),
+                                    egui::RichText::new(
+                                        "在下方输入文本消息，或直接把图片、文档拖入窗口即可加密发给手机",
+                                    )
+                                    .size(12.0)
+                                    .color(p.text_muted),
                                 );
                             });
                             return;
@@ -1085,7 +1018,7 @@ impl CrossSyncApp {
                                     p.text_primary
                                 };
                                 let meta_color = if c.from_pc {
-                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 180)
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 185)
                                 } else {
                                     p.text_muted
                                 };
@@ -1095,7 +1028,7 @@ impl CrossSyncApp {
                                     .rounding(egui::Rounding::same(12.0))
                                     .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                                     .show(ui, |ui| {
-                                        ui.set_max_width(420.0);
+                                        ui.set_max_width(430.0);
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing.y = 3.0;
                                             ui.label(
@@ -1121,121 +1054,308 @@ impl CrossSyncApp {
 
         ui.add_space(10.0);
 
-        // 底部复合输入栏
-        card_frame(p).inner_margin(egui::Margin::same(8.0)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.chat_input)
-                        .hint_text("输入消息按回车发送（AES-256-GCM 端到端加密）...")
-                        .frame(false)
-                        .desired_width(ui.available_width() - 88.0),
-                );
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let send_btn = egui::Button::new(
-                    egui::RichText::new("发送")
-                        .color(egui::Color32::WHITE)
-                        .strong(),
-                )
-                .fill(p.accent);
-                if (ui.add_sized([76.0, 30.0], send_btn).clicked() || enter)
-                    && !self.chat_input.trim().is_empty()
-                {
-                    let txt = self.chat_input.trim().to_string();
-                    self.chat_input.clear();
+        card_frame(p)
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.chat_input)
+                            .hint_text("输入消息按回车发送，或直接拖入文件...")
+                            .frame(false)
+                            .desired_width(ui.available_width() - 88.0),
+                    );
+                    let enter =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let send_btn = egui::Button::new(
+                        egui::RichText::new("发送")
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(p.accent);
+                    if (ui.add_sized([76.0, 30.0], send_btn).clicked() || enter)
+                        && !self.chat_input.trim().is_empty()
                     {
-                        let mut g = self.shared.lock().unwrap();
-                        let name = g.device_name.clone();
-                        g.chats.push(ChatItem {
-                            from_pc: true,
-                            sender: name,
-                            text: txt.clone(),
-                            time: now_hms(),
-                        });
+                        let txt = self.chat_input.trim().to_string();
+                        self.chat_input.clear();
+                        {
+                            let mut g = self.shared.lock().unwrap();
+                            let name = g.device_name.clone();
+                            g.chats.push(ChatItem {
+                                from_pc: true,
+                                sender: name,
+                                text: txt.clone(),
+                                time: now_hms(),
+                            });
+                        }
+                        let _ = self.cmd_tx.send(UiCommand::SendChat(txt));
                     }
-                    let _ = self.cmd_tx.send(UiCommand::SendChat(txt));
-                }
+                });
             });
-        });
     }
 
-    fn render_logs(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.log_filter, LogFilter::All, "全部日志");
-            ui.selectable_value(&mut self.log_filter, LogFilter::Transport, "通道与加密");
-            ui.selectable_value(&mut self.log_filter, LogFilter::Business, "通知与剪贴板");
+    fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &ThemePalette) {
+        ui.heading(
+            egui::RichText::new("偏好设置")
+                .size(18.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(12.0);
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("清空").clicked() {
-                    self.shared.lock().unwrap().logs.clear();
-                }
-                if ui.button("复制全部").clicked() {
-                    let all: String = self
-                        .shared
-                        .lock()
-                        .unwrap()
-                        .logs
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(all);
-                        self.show_toast("诊断日志已复制到剪贴板");
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. 界面缩放与外观
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("界面显示与缩放倍率")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                let native_dpi = ctx.native_pixels_per_point();
+                let dpi_hint = match native_dpi {
+                    Some(v) => format!("当前已识别 Windows 系统缩放倍率: {:.0}%", v * 100.0),
+                    None => "未读取到系统 DPI，建议下方手动选择合适倍率".to_string(),
+                };
+                ui.label(egui::RichText::new(dpi_hint).size(11.5).color(p.text_muted));
+                ui.add_space(8.0);
+
+                let current_manual = self.shared.lock().unwrap().config.manual_scale;
+                let choices: [(Option<f32>, &str); 6] = [
+                    (None, "跟随系统"),
+                    (Some(1.0), "100%"),
+                    (Some(1.25), "125%"),
+                    (Some(1.5), "150%"),
+                    (Some(1.75), "175%"),
+                    (Some(2.0), "200%"),
+                ];
+                ui.horizontal_wrapped(|ui| {
+                    for (opt, label) in choices {
+                        let selected = match (current_manual, opt) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => (a - b).abs() < 0.01,
+                            _ => false,
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .color(if selected {
+                                    egui::Color32::WHITE
+                                } else {
+                                    p.text_primary
+                                })
+                                .strong(),
+                        )
+                        .fill(if selected { p.accent } else { p.bg_card_subtle });
+                        if ui.add_sized([76.0, 30.0], btn).clicked() && !selected {
+                            {
+                                let mut g = self.shared.lock().unwrap();
+                                g.config.manual_scale = opt;
+                                g.config.save();
+                            }
+                            apply_dpi_scale(ctx, opt);
+                            self.show_toast(format!("界面缩放已设为: {}", label));
+                        }
                     }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 2. 托盘常驻与通知提醒
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("桌面集成与提醒")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(8.0);
+
+                let (mut min_tray, mut native_toast, mut auto_wfd) = {
+                    let g = self.shared.lock().unwrap();
+                    (
+                        g.config.minimize_to_tray,
+                        g.config.native_toast_enabled,
+                        g.config.auto_wifi_direct,
+                    )
+                };
+
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("关闭窗口时最小化到系统托盘");
+                        ui.label(
+                            egui::RichText::new("保持静默接收手机通知，右键托盘图标可彻底退出")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= toggle_switch(ui, &mut min_tray, p).changed();
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Windows 右下角原生弹窗提醒");
+                        ui.label(
+                            egui::RichText::new("收到手机通知时弹出系统横幅，支持在弹窗内直接回复")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= toggle_switch(ui, &mut native_toast, p).changed();
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("非同局域网自动启用无线直连（Wi-Fi Direct）");
+                        ui.label(
+                            egui::RichText::new("手机使用移动数据或处于不同路由器时，自动建立加密直连")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= toggle_switch(ui, &mut auto_wfd, p).changed();
+                    });
+                });
+
+                if changed {
+                    let mut g = self.shared.lock().unwrap();
+                    g.config.minimize_to_tray = min_tray;
+                    g.config.native_toast_enabled = native_toast;
+                    g.config.auto_wifi_direct = auto_wfd;
+                    g.config.save();
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // 3. 设备电源与安全管理
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("连接与省电管理")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(6.0);
+
+                let (caps_line, wd_info, dl_dir) = {
+                    let g = self.shared.lock().unwrap();
+                    (
+                        g.capabilities.summary_line(),
+                        g.wifi_direct.clone(),
+                        g.download_dir.clone(),
+                    )
+                };
+
+                ui.label(
+                    egui::RichText::new(format!("本机无线能力: {}", caps_line))
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                if let Some(info) = wd_info {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "当前无线直连热点: {} ({}:45890)",
+                            info.ssid, info.host_ip
+                        ))
+                        .size(11.5)
+                        .color(p.info),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(format!("文件默认保存路径: {}", dl_dir.display()))
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let stop_btn = egui::Button::new(
+                        egui::RichText::new("彻底断开并停止手机后台待机").color(p.danger),
+                    )
+                    .fill(p.bg_card_subtle)
+                    .stroke(egui::Stroke::new(1.0_f32, p.danger));
+                    if ui
+                        .add(stop_btn)
+                        .on_hover_text("彻底关闭手机的自动唤醒待机，下次需在手机上重新打开")
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(UiCommand::StopPhone);
+                        self.show_toast("已发送彻底停止后台待机指令");
+                    }
+
+                    if ui.button("打开接收目录").clicked() {
+                        let _ = std::process::Command::new("explorer").arg(&dl_dir).spawn();
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 4. 折叠诊断日志（平时隐藏，排查问题时按需展开）
+            card_frame(p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let label = if self.show_advanced_logs {
+                        "收起连接诊断日志"
+                    } else {
+                        "展开连接诊断日志（排障用）"
+                    };
+                    if ui.button(label).clicked() {
+                        self.show_advanced_logs = !self.show_advanced_logs;
+                    }
+                    if self.show_advanced_logs {
+                        if ui.button("复制日志").clicked() {
+                            let all: String = self
+                                .shared
+                                .lock()
+                                .unwrap()
+                                .logs
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(all);
+                                self.show_toast("日志已复制");
+                            }
+                        }
+                        if ui.button("清空").clicked() {
+                            self.shared.lock().unwrap().logs.clear();
+                        }
+                    }
+                });
+
+                if self.show_advanced_logs {
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(p.bg_card_subtle)
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(220.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    let g = self.shared.lock().unwrap();
+                                    for line in &g.logs {
+                                        ui.label(
+                                            egui::RichText::new(line)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                        );
+                                    }
+                                });
+                        });
                 }
             });
         });
-        ui.add_space(8.0);
-
-        egui::Frame::none()
-            .fill(p.bg_card_subtle)
-            .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .rounding(egui::Rounding::same(10.0))
-            .inner_margin(egui::Margin::same(12.0))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let g = self.shared.lock().unwrap();
-                        for line in &g.logs {
-                            let keep = match self.log_filter {
-                                LogFilter::All => true,
-                                LogFilter::Transport => {
-                                    line.contains("[BLE]")
-                                        || line.contains("[LAN]")
-                                        || line.contains("[TCP")
-                                        || line.contains("[Wi-Fi Direct]")
-                                        || line.contains("[按需后台]")
-                                }
-                                LogFilter::Business => {
-                                    line.contains("[通知")
-                                        || line.contains("[剪贴板")
-                                        || line.contains("[消息")
-                                        || line.contains("[文件")
-                                }
-                            };
-                            if !keep {
-                                continue;
-                            }
-                            let color = if line.contains("失败") || line.contains("拒绝") || line.contains("异常") {
-                                p.danger
-                            } else if line.contains("[Wi-Fi Direct]") {
-                                p.info
-                            } else if line.contains("完成 P-256") || line.contains("[通知") {
-                                p.success
-                            } else if line.contains("[BLE]") {
-                                p.warning
-                            } else {
-                                p.text_primary
-                            };
-                            ui.label(
-                                egui::RichText::new(line)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(color),
-                            );
-                        }
-                    });
-            });
     }
 }

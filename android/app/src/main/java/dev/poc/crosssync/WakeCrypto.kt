@@ -229,18 +229,37 @@ class E2eeSession(
     }
 }
 
+data class ChatEntry(
+    val fromPhone: Boolean,
+    val sender: String,
+    val text: String,
+    val time: String
+)
+
 object PocState {
     @Volatile var lifecycleState: String = "DEEP_OFF"
     @Volatile var activeTransport: String = "NONE" // NONE | BLE | LAN | WIFI_DIRECT
     @Volatile var e2eeEstablished: Boolean = false
     @Volatile var notificationsMode: String = "INTERACTIVE"
     @Volatile var clipboardMode: String = "ON_DEMAND"
+    @Volatile var peerDeviceName: String? = null
     @Volatile var lastPeerAddress: String? = null
     @Volatile var lastLanEndpoint: String? = null
 
+    private val chats = CopyOnWriteArrayList<ChatEntry>()
     private val logs = CopyOnWriteArrayList<String>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    fun addChat(fromPhone: Boolean, sender: String, text: String) {
+        chats.add(ChatEntry(fromPhone, sender, text, fmt.format(Date())))
+        while (chats.size > 200) {
+            chats.removeAt(0)
+        }
+        notifyChanged()
+    }
+
+    fun getChats(): List<ChatEntry> = chats.toList()
 
     fun log(msg: String) {
         val line = "[${fmt.format(Date())}] $msg"
