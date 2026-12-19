@@ -164,27 +164,39 @@ fn spawn_backend_engine(
                     can_reply,
                     can_dismiss,
                 } => {
-                    let show_toast = {
+                    let (show_toast, high_priority) = {
                         let mut g = shared_in.lock().unwrap();
-                        g.push_log(format!(
-                            "[通知 <- {}] [{}] {} : {}",
-                            transport, app_name, title, text
-                        ));
                         if let Some(existing) =
                             g.notifications.iter_mut().find(|n| n.notif_key == notif_key)
                         {
-                            let content_changed = existing.title != title || existing.text != text;
-                            existing.title = title.clone();
-                            existing.text = text.clone();
-                            existing.can_reply = can_reply;
-                            existing.can_dismiss = can_dismiss;
-                            existing.is_dismissed = false;
-                            if content_changed {
+                            // 通知 update 不重复同步/不重复提醒：如果当前仍在活跃记录中则静默忽略重复提醒
+                            if !existing.is_dismissed {
+                                existing.title = title.clone();
+                                existing.text = text.clone();
+                                existing.can_reply = can_reply;
+                                existing.can_dismiss = can_dismiss;
+                                (false, g.config.toast_high_priority)
+                            } else {
+                                existing.title = title.clone();
+                                existing.text = text.clone();
+                                existing.can_reply = can_reply;
+                                existing.can_dismiss = can_dismiss;
+                                existing.is_dismissed = false;
                                 existing.is_read = false;
+                                existing.highlight_unread = true;
                                 existing.received_time = now_hms();
+                                g.push_log(format!(
+                                    "[通知 <- {}] [{}] {} : {}",
+                                    transport, app_name, title, text
+                                ));
+                                (g.config.native_toast_enabled, g.config.toast_high_priority)
                             }
                         } else {
                             let seq_id = g.alloc_seq();
+                            g.push_log(format!(
+                                "[通知 <- {}] [{}] {} : {}",
+                                transport, app_name, title, text
+                            ));
                             g.notifications.insert(
                                 0,
                                 NotificationItem {
@@ -197,15 +209,15 @@ fn spawn_backend_engine(
                                     can_reply,
                                     can_dismiss,
                                     is_read: false,
+                                    highlight_unread: true,
                                     is_dismissed: false,
                                     reply_draft: String::new(),
                                     received_time: now_hms(),
                                 },
                             );
+                            (g.config.native_toast_enabled, g.config.toast_high_priority)
                         }
-                        (g.config.native_toast_enabled, g.config.toast_high_priority)
                     };
-                    let (show_toast, high_priority) = show_toast;
                     if show_toast {
                         let tx_cb = cmd_tx_for_toast.clone();
                         let ctx_cb = Arc::clone(&ctx_for_toast);
@@ -237,16 +249,23 @@ fn spawn_backend_engine(
                 }
                 ControlMessage::NotificationRemove { notif_key } => {
                     let mut g = shared_in.lock().unwrap();
-                    // 手机侧清除通知时：保留通知记录，仅标记为已清除+已读
+                    // 手机侧清理通知时：保留通知记录，仅标记为已清理+已读
                     g.mark_notification_dismissed(&notif_key);
-                    g.push_log(format!("[通知同步清除 <- {}] {}（已保留记录）", transport, notif_key));
+                    g.push_log(format!("[通知同步清理 <- {}] {}（已保留记录）", transport, notif_key));
                 }
                 ControlMessage::FeatureConfigUpdate { features } => {
                     let mut g = shared_in.lock().unwrap();
                     g.features = features.clone();
+                    if g.config.ignore_system_notifications != features.ignore_system_notifications {
+                        g.config.ignore_system_notifications = features.ignore_system_notifications;
+                        g.config.save();
+                    }
                     g.push_log(format!(
-                        "[同步策略 <- {}] 手机端已更新: 通知={} 剪贴板={}",
-                        transport, features.notifications_mode, features.clipboard_mode
+                        "[同步策略 <- {}] 手机端已更新: 通知={} 剪贴板={} 过滤系统通知={}",
+                        transport,
+                        features.notifications_mode,
+                        features.clipboard_mode,
+                        features.ignore_system_notifications
                     ));
                 }
                 ControlMessage::NotificationReplyResult {

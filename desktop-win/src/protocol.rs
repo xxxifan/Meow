@@ -41,6 +41,9 @@ pub struct FeatureConfig {
     /// "OFF" | "ON_DEMAND" | "AUTO_SESSION"
     pub clipboard_mode: String,
     pub clipboard_lease_sec: u32,
+    /// 不同步系统应用/厂商官方 App 的通知
+    #[serde(default)]
+    pub ignore_system_notifications: bool,
 }
 
 impl Default for FeatureConfig {
@@ -49,6 +52,7 @@ impl Default for FeatureConfig {
             notifications_mode: "INTERACTIVE".to_string(),
             clipboard_mode: "ON_DEMAND".to_string(),
             clipboard_lease_sec: 0,
+            ignore_system_notifications: false,
         }
     }
 }

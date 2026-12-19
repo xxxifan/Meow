@@ -164,14 +164,14 @@ pub fn show_phone_notification_toast(
             <input id="replyBox" type="text" placeHolderContent="输入回复直接发送至手机..." />
             <action content="回复" activationType="foreground" arguments="reply" hint-inputId="replyBox" />
             <action content="已读" activationType="foreground" arguments="read" />
-            <action content="同步清除" activationType="foreground" arguments="dismiss" />
+            <action content="清理" activationType="foreground" arguments="dismiss" />
         </actions>
         "#
     } else if can_dismiss {
         r#"
         <actions>
             <action content="标为已读" activationType="foreground" arguments="read" />
-            <action content="在手机上清除" activationType="foreground" arguments="dismiss" />
+            <action content="在手机上清理" activationType="foreground" arguments="dismiss" />
         </actions>
         "#
     } else {

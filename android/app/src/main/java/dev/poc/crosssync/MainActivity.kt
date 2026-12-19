@@ -55,9 +55,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etChatInput: EditText
 
     private lateinit var etPcIp: EditText
+    private lateinit var switchIgnoreSystemNotifs: MaterialSwitch
 
     private var suppressSwitchEvent = false
     private var suppressClipSwitchEvent = false
+    private var suppressIgnoreSysEvent = false
     private var lastRenderedTimelineVersion = -1L
     private var showNotifsInTimeline = true
     private val expandedNotifKeys = mutableSetOf<String>()
@@ -125,8 +127,10 @@ class MainActivity : AppCompatActivity() {
         chatListContainer = findViewById(R.id.chatListContainer)
         etChatInput = findViewById(R.id.etChatInput)
         etPcIp = findViewById(R.id.etPcIp)
+        switchIgnoreSystemNotifs = findViewById(R.id.switchIgnoreSystemNotifs)
 
         etPcIp.setText(prefs.getString("pc_ip", "192.168.1.51"))
+        PocState.ignoreSystemNotifications = prefs.getBoolean("ignore_sys_notifs", false)
 
         // 底部三栏切换
         val bottomNav = findViewById<BottomNavigationView>(R.id.bottomNav)
@@ -271,6 +275,24 @@ class MainActivity : AppCompatActivity() {
             val ip = etPcIp.text.toString().trim()
             prefs.edit().putString("pc_ip", ip).apply()
             Toast.makeText(this, "已保存电脑地址: $ip", Toast.LENGTH_SHORT).show()
+        }
+
+        switchIgnoreSystemNotifs.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressIgnoreSysEvent) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean("ignore_sys_notifs", isChecked).apply()
+            PocState.ignoreSystemNotifications = isChecked
+            if (PocState.lifecycleState.startsWith("ACTIVE")) {
+                startService(Intent(this, SyncSessionService::class.java).apply {
+                    action = SyncSessionService.ACTION_UPDATE_IGNORE_SYSTEM_NOTIFS
+                    putExtra(SyncSessionService.EXTRA_IGNORE_SYSTEM_NOTIFS, isChecked)
+                })
+            }
+            Toast.makeText(
+                this,
+                if (isChecked) "已开启：不同步系统应用通知" else "已关闭：恢复同步系统通知",
+                Toast.LENGTH_SHORT
+            ).show()
+            refreshUi()
         }
 
         findViewById<View>(R.id.btnSendTestNotif).setOnClickListener {
@@ -534,7 +556,15 @@ class MainActivity : AppCompatActivity() {
         styleModeBtn(btnClipOnDemand, PocState.clipboardMode == "ON_DEMAND")
         styleModeBtn(btnClipAuto, PocState.clipboardMode == "AUTO_SESSION")
 
-        tvSyncSummary.text = "通知同步：$notifStr\n剪贴板策略：$clipStr"
+        suppressIgnoreSysEvent = true
+        switchIgnoreSystemNotifs.isChecked = PocState.ignoreSystemNotifications
+        suppressIgnoreSysEvent = false
+        if (prefs.getBoolean("ignore_sys_notifs", false) != PocState.ignoreSystemNotifications) {
+            prefs.edit().putBoolean("ignore_sys_notifs", PocState.ignoreSystemNotifications).apply()
+        }
+
+        val sysFilterStr = if (PocState.ignoreSystemNotifications) " · 已过滤系统通知" else ""
+        tvSyncSummary.text = "通知同步：$notifStr$sysFilterStr\n剪贴板策略：$clipStr"
 
         // 5. 若最新拿到了 PC IP 则同步保存到偏好
         val latestIp = PocState.lastLanEndpoint?.substringBefore(":")
@@ -698,7 +728,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val statusTag = when {
-                        n.isDismissed -> " · 已清除"
+                        n.isDismissed -> " · 已清理"
                         n.isRead -> " · 已读"
                         else -> " · 未读"
                     }
@@ -787,9 +817,9 @@ class MainActivity : AppCompatActivity() {
                             })
                         }
                         if (!n.isDismissed && n.canDismiss) {
-                            btnRow.addView(makeChip("清除(同步)", Color.WHITE, Color.parseColor("#334155")) {
+                            btnRow.addView(makeChip("清理", Color.WHITE, Color.parseColor("#334155")) {
                                 CrossSyncNotificationListenerService.dismissNotification(n.notifKey)
-                                Toast.makeText(this, "已清除手机通知（记录已保留）", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this, "已清理手机通知并设为已读（记录已保留）", Toast.LENGTH_SHORT).show()
                             })
                         }
                         btnRow.addView(makeChip("删除记录", Color.parseColor("#FCA5A5"), Color.parseColor("#451A1A")) {

@@ -57,6 +57,7 @@ class SyncSessionService : Service() {
         const val ACTION_STOP_TO_DEEP_OFF = "dev.poc.crosssync.STOP_TO_DEEP_OFF_V2"
         const val ACTION_PUSH_CLIPBOARD = "dev.poc.crosssync.PUSH_CLIPBOARD_V2"
         const val ACTION_UPDATE_CLIPBOARD_MODE = "dev.poc.crosssync.UPDATE_CLIPBOARD_MODE_V2"
+        const val ACTION_UPDATE_IGNORE_SYSTEM_NOTIFS = "dev.poc.crosssync.UPDATE_IGNORE_SYS_NOTIFS_V2"
         const val ACTION_SEND_CHAT = "dev.poc.crosssync.SEND_CHAT_V2"
         const val ACTION_SEND_FILE_URI = "dev.poc.crosssync.SEND_FILE_URI_V2"
 
@@ -65,6 +66,7 @@ class SyncSessionService : Service() {
         const val EXTRA_CHAT_TEXT = "chat_text"
         const val EXTRA_FILE_URI = "file_uri"
         const val EXTRA_CLIPBOARD_MODE = "clipboard_mode"
+        const val EXTRA_IGNORE_SYSTEM_NOTIFS = "ignore_system_notifications"
 
         private const val CHANNEL_SESSION = "crosssync_session"
         private const val CHANNEL_MSG = "crosssync_msg"
@@ -177,9 +179,27 @@ class SyncSessionService : Service() {
                         put("notifications_mode", PocState.notificationsMode)
                         put("clipboard_mode", mode)
                         put("clipboard_lease_sec", leaseSec)
+                        put("ignore_system_notifications", PocState.ignoreSystemNotifications)
                     })
                 })
                 PocState.log("[剪贴板] 本机切换策略 -> $mode，已同步回电脑端")
+                return START_STICKY
+            }
+            ACTION_UPDATE_IGNORE_SYSTEM_NOTIFS -> {
+                val ignoreSys = intent.getBooleanExtra(EXTRA_IGNORE_SYSTEM_NOTIFS, false)
+                PocState.ignoreSystemNotifications = ignoreSys
+                PocState.notifyUi()
+                val leaseSec = if (PocState.clipboardMode == "AUTO_SESSION") 1800 else 0
+                enqueueOutboundControl(JSONObject().apply {
+                    put("type", "FeatureConfigUpdate")
+                    put("features", JSONObject().apply {
+                        put("notifications_mode", PocState.notificationsMode)
+                        put("clipboard_mode", PocState.clipboardMode)
+                        put("clipboard_lease_sec", leaseSec)
+                        put("ignore_system_notifications", ignoreSys)
+                    })
+                })
+                PocState.log("[通知] 本机切换不同步系统通知=$ignoreSys，已同步回电脑端")
                 return START_STICKY
             }
             ACTION_SEND_CHAT -> {
@@ -977,14 +997,17 @@ class SyncSessionService : Service() {
         val notif = feat.optString("notifications_mode", "INTERACTIVE")
         val clip = feat.optString("clipboard_mode", "ON_DEMAND")
         val leaseSec = feat.optInt("clipboard_lease_sec", 0)
+        val ignoreSys = feat.optBoolean("ignore_system_notifications", PocState.ignoreSystemNotifications)
         PocState.notificationsMode = notif
         PocState.clipboardMode = clip
+        PocState.ignoreSystemNotifications = ignoreSys
         if (notif == "OFF") {
             CrossSyncNotificationListenerService.requestUnbindIfBound()
         } else if (PocState.lifecycleState.startsWith("ACTIVE")) {
             CrossSyncNotificationListenerService.requestBind(this)
         }
         updateAutoClipboardListener(clip == "AUTO_SESSION", leaseSec)
+        PocState.notifyUi()
     }
 
     private fun updateAutoClipboardListener(enable: Boolean, leaseSec: Int) {

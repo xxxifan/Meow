@@ -261,6 +261,7 @@ object PocState {
     @Volatile var e2eeEstablished: Boolean = false
     @Volatile var notificationsMode: String = "INTERACTIVE"
     @Volatile var clipboardMode: String = "ON_DEMAND"
+    @Volatile var ignoreSystemNotifications: Boolean = false
     @Volatile var peerDeviceName: String? = null
     @Volatile var lastPeerAddress: String? = null
     @Volatile var lastLanEndpoint: String? = null

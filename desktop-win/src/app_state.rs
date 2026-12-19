@@ -19,6 +19,7 @@ pub struct NotificationItem {
     pub can_reply: bool,
     pub can_dismiss: bool,
     pub is_read: bool,
+    pub highlight_unread: bool,
     pub is_dismissed: bool,
     pub reply_draft: String,
     pub received_time: String,
@@ -89,6 +90,8 @@ impl AppSharedState {
     pub fn new(device_name: String, capabilities: LocalCapabilities, config: AppConfig) -> Self {
         let download_dir = PathBuf::from(r"E:\Gemini\Project\CrossSyncPoC\downloads");
         let _ = std::fs::create_dir_all(&download_dir);
+        let mut features = FeatureConfig::default();
+        features.ignore_system_notifications = config.ignore_system_notifications;
         Self {
             device_name,
             capabilities,
@@ -99,7 +102,7 @@ impl AppSharedState {
             peer_name: None,
             peer_addr: None,
             e2ee_established: false,
-            features: FeatureConfig::default(),
+            features,
             wifi_direct: None,
             notifications: Vec::new(),
             chats: Vec::new(),
@@ -161,8 +164,24 @@ impl AppSharedState {
         for n in &mut self.notifications {
             if notif_key == "*" || n.notif_key == notif_key {
                 n.is_read = true;
+                n.highlight_unread = false;
             }
         }
+    }
+
+    /// 从其他页或其他软件切入时：清理上一轮旧高亮，将本轮未读通知设为已读并保留高亮以供一眼辨认
+    pub fn mark_unread_read_and_highlight(&mut self) -> usize {
+        let mut newly_marked = 0usize;
+        for n in &mut self.notifications {
+            if !n.is_read {
+                n.is_read = true;
+                n.highlight_unread = true;
+                newly_marked += 1;
+            } else {
+                n.highlight_unread = false;
+            }
+        }
+        newly_marked
     }
 
     pub fn mark_notification_dismissed(&mut self, notif_key: &str) {
@@ -170,6 +189,7 @@ impl AppSharedState {
             if notif_key == "*" || n.notif_key == notif_key {
                 n.is_dismissed = true;
                 n.is_read = true;
+                n.highlight_unread = false;
             }
         }
     }

@@ -17,6 +17,9 @@ pub struct AppConfig {
     /// 使用高优先级 / 紧急通知场景（置顶显示，配合 Windows 优先通知可在请勿打扰时弹出横幅）
     #[serde(default = "default_true")]
     pub toast_high_priority: bool,
+    /// 不同步系统应用与手机厂商官方 App 的通知
+    #[serde(default)]
+    pub ignore_system_notifications: bool,
     /// 非同一局域网 / 移动数据时自动启用 Wi-Fi Direct
     pub auto_wifi_direct: bool,
 }
@@ -29,6 +32,7 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             native_toast_enabled: true,
             toast_high_priority: true,
+            ignore_system_notifications: false,
             auto_wifi_direct: true,
         }
     }
