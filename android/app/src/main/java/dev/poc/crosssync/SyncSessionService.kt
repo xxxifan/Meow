@@ -305,6 +305,9 @@ class SyncSessionService : Service() {
                     PocState.lifecycleState != "DEEP_OFF"
                 if (stillRunning) {
                     if (everEstablished && transportLabel == "LAN" && reconnectAttempt < 1) {
+                        // 断开瞬间立刻退出“已连接”显示，切换为重连态，杜绝假在线！
+                        PocState.updateState("RECONNECTING", "NONE", false)
+                        updateForegroundText("连接已断开，正在尝试重连...")
                         PocState.log("[LAN] 已建立连接意外断开，1秒后优先尝试原局域网重连...")
                         mainHandler.postDelayed({
                             if (PocState.lifecycleState != "HARDWARE_STANDBY" &&
@@ -315,8 +318,15 @@ class SyncSessionService : Service() {
                             }
                         }, 1000)
                     } else if (fallbackToBleOnFail) {
+                        PocState.updateState("RECONNECTING", "NONE", false)
+                        updateForegroundText("正在通过低功耗蓝牙寻找电脑...")
                         PocState.log("[路由] 非同一局域网/网关不可达 -> 切换可连接 BLE 并默认启用 Wi-Fi Direct！")
                         discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
+                    } else if (bleE2ee != null) {
+                        PocState.updateState("ACTIVE_BLE", "BLE", true)
+                        updateForegroundText("已切回低功耗蓝牙加密连接")
+                    } else {
+                        teardownToState("HARDWARE_STANDBY", "tcp_closed_no_fallback")
                     }
                 }
             } finally {
@@ -327,6 +337,13 @@ class SyncSessionService : Service() {
                     tcpSocket = null
                     tcpOut = null
                     tcpE2ee = null
+                    if (PocState.lifecycleState == "ACTIVE_LAN" || PocState.lifecycleState == "ACTIVE_WIFI_DIRECT") {
+                        if (bleE2ee != null) {
+                            PocState.updateState("ACTIVE_BLE", "BLE", true)
+                        } else {
+                            PocState.updateState("RECONNECTING", "NONE", false)
+                        }
+                    }
                 }
             }
         }
@@ -414,14 +431,14 @@ class SyncSessionService : Service() {
         activeGattScanCb = cb
         scanner.startScan(listOf(filter), settings, cb)
 
-        // 8 秒未扫描到则优雅退回 L1
+        // 4 秒未扫描到 PC 可连接 GATT 即干净退回省电待命
         mainHandler.postDelayed({
             if (!found.get() && !tcpConnected.get() && bluetoothGatt == null) {
                 stopActiveGattScan()
                 PocState.log("[BLE] 扫描 PC GATT 超时，退回 L1 待命")
                 teardownToState("HARDWARE_STANDBY", "gatt_scan_timeout")
             }
-        }, 8000)
+        }, 4000)
     }
 
     @SuppressLint("MissingPermission")

@@ -129,7 +129,10 @@ class MainActivity : AppCompatActivity() {
 
         // Hero 主操作按钮（连接 / 暂停）
         btnHeroAction.setOnClickListener {
-            if (PocState.lifecycleState.startsWith("ACTIVE")) {
+            if (PocState.lifecycleState.startsWith("ACTIVE") ||
+                PocState.lifecycleState == "RECONNECTING" ||
+                PocState.lifecycleState == "WAKING"
+            ) {
                 startService(Intent(this, SyncSessionService::class.java).apply {
                     action = SyncSessionService.ACTION_STOP_TO_STANDBY
                 })
@@ -318,6 +321,12 @@ class MainActivity : AppCompatActivity() {
                 tvHeroSubtitle.text = "已检测到电脑唤醒信号，正在完成安全握手"
                 btnHeroAction.text = "取消连接"
             }
+            "RECONNECTING" -> {
+                dotDrawable.setColor(Color.parseColor("#F59E0B"))
+                tvHeroTitle.text = "连接已断开，正在重连..."
+                tvHeroSubtitle.text = "正在尝试恢复加密链路，若电脑已关闭将自动转入省电待机"
+                btnHeroAction.text = "暂停并转入待机"
+            }
             "HARDWARE_STANDBY" -> {
                 dotDrawable.setColor(Color.parseColor("#3B82F6"))
                 tvHeroTitle.text = "等待电脑自动唤醒"
@@ -336,7 +345,10 @@ class MainActivity : AppCompatActivity() {
 
         // 3. 同步自动唤醒开关状态
         suppressSwitchEvent = true
-        switchAutoWake.isChecked = isActive || PocState.lifecycleState == "HARDWARE_STANDBY" || PocState.lifecycleState == "WAKING"
+        switchAutoWake.isChecked = isActive ||
+            PocState.lifecycleState == "HARDWARE_STANDBY" ||
+            PocState.lifecycleState == "WAKING" ||
+            PocState.lifecycleState == "RECONNECTING"
         suppressSwitchEvent = false
 
         // 4. 同步策略摘要
