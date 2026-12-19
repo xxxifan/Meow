@@ -61,6 +61,7 @@ class MainActivity : AppCompatActivity() {
     private var lastRenderedTimelineVersion = -1L
     private var showNotifsInTimeline = true
     private val expandedNotifKeys = mutableSetOf<String>()
+    private var testNotifSeq = 0
     private var isForegroundResumed = false
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var autoConnectRunnable: Runnable? = null
@@ -272,6 +273,10 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "已保存电脑地址: $ip", Toast.LENGTH_SHORT).show()
         }
 
+        findViewById<View>(R.id.btnSendTestNotif).setOnClickListener {
+            sendTestNotification()
+        }
+
         findViewById<View>(R.id.btnViewLogs).setOnClickListener {
             MaterialAlertDialogBuilder(this)
                 .setTitle("连接诊断日志")
@@ -358,6 +363,69 @@ class MainActivity : AppCompatActivity() {
     private fun hasNotificationListenerAccess(): Boolean {
         val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
         return enabled.contains(packageName)
+    }
+
+    private fun sendTestNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestBleAndNotifPerms()
+            Toast.makeText(this, "请先授予通知权限后再发送测试通知", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        testNotifSeq += 1
+        val notifId = 2000 + testNotifSeq
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        nm.createNotificationChannel(
+            android.app.NotificationChannel(
+                TestNotificationReplyReceiver.CHANNEL_TEST_NOTIF,
+                "CrossSync 测试通知",
+                android.app.NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "用于测试手机通知实时同步、桌面弹窗与远程回复"
+            }
+        )
+
+        val replyIntent = Intent(this, TestNotificationReplyReceiver::class.java).apply {
+            action = TestNotificationReplyReceiver.ACTION_TEST_REPLY
+            putExtra(TestNotificationReplyReceiver.EXTRA_NOTIF_ID, notifId)
+        }
+        val piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) android.app.PendingIntent.FLAG_MUTABLE else 0
+        val replyPi = android.app.PendingIntent.getBroadcast(this, notifId, replyIntent, piFlags)
+
+        val remoteInput = androidx.core.app.RemoteInput.Builder(TestNotificationReplyReceiver.KEY_TEST_REPLY)
+            .setLabel("输入回复内容...")
+            .build()
+        val replyAction = androidx.core.app.NotificationCompat.Action.Builder(
+            android.R.drawable.ic_menu_send,
+            "回复",
+            replyPi
+        ).addRemoteInput(remoteInput).build()
+
+        val timeStr = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        val extras = Bundle().apply {
+            putBoolean("crosssync_allow_forward", true)
+        }
+
+        val notif = androidx.core.app.NotificationCompat.Builder(this, TestNotificationReplyReceiver.CHANNEL_TEST_NOTIF)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("CrossSync 测试通知 #$testNotifSeq")
+            .setContentText("[$timeStr] 验证 Windows 弹窗提醒、未读状态、远程回复与同步清除功能")
+            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .addAction(replyAction)
+            .addExtras(extras)
+            .build()
+
+        nm.notify(notifId, notif)
+        val hint = if (PocState.lifecycleState.startsWith("ACTIVE") && PocState.notificationsMode != "OFF") {
+            "已发起测试通知 #$testNotifSeq，请查看 Windows 弹窗与界面提醒"
+        } else {
+            "已发起本机测试通知 #$testNotifSeq（当前未连接或通知同步已关闭）"
+        }
+        Toast.makeText(this, hint, Toast.LENGTH_SHORT).show()
     }
 
     private fun requestBleAndNotifPerms() {

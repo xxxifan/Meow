@@ -95,12 +95,13 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
-        if (sbn.packageName == packageName) return
+        val extras = sbn.notification.extras
+        val allowSelfTest = extras.getBoolean("crosssync_allow_forward", false)
+        if (sbn.packageName == packageName && !allowSelfTest) return
         if (PocState.notificationsMode == "OFF") return
         val isActive = PocState.lifecycleState.startsWith("ACTIVE")
         if (!isActive) return
 
-        val extras = sbn.notification.extras
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
         if (title.isBlank() && text.isBlank()) return

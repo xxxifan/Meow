@@ -52,6 +52,10 @@
             android:name=".WakeBroadcastReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".TestNotificationReplyReceiver"
+            android:exported="false" />
+
         <service
             android:name=".SyncSessionService"
             android:exported="false"
