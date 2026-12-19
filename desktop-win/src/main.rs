@@ -657,10 +657,14 @@ fn main() -> Result<()> {
         });
     }
 
+    let (init_w, init_h) = gui::compute_initial_window_size(
+        shared.lock().unwrap().config.manual_scale,
+    );
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1060.0, 690.0])
-            .with_min_inner_size([840.0, 560.0])
+            .with_inner_size([init_w, init_h])
+            .with_min_inner_size([920.0, 600.0])
             .with_title("CrossSync"),
         ..Default::default()
     };

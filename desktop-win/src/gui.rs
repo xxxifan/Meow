@@ -71,6 +71,49 @@ impl ThemePalette {
     }
 }
 
+const BASE_WINDOW_W: f32 = 1240.0;
+const BASE_WINDOW_H: f32 = 800.0;
+
+/// 读取 Windows 系统当前主屏 DPI 缩放倍率（1.0 = 100%, 1.25 = 125%, 1.5 = 150% ...）
+pub fn query_windows_system_scale() -> f32 {
+    unsafe {
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem();
+        if dpi >= 72 && dpi <= 480 {
+            (dpi as f32) / 96.0
+        } else {
+            1.0
+        }
+    }
+}
+
+/// 读取主屏物理分辨率（用于防止放大后窗口超出屏幕工作区）
+fn query_primary_screen_px() -> (f32, f32) {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1024) as f32;
+        let h = GetSystemMetrics(SM_CYSCREEN).max(720) as f32;
+        (w, h)
+    }
+}
+
+/// 按系统显示倍率与用户手动倍率计算合适的初始逻辑窗口大小（确保放大内容时窗口也随之增大且不溢出屏幕）
+pub fn compute_initial_window_size(manual_scale: Option<f32>) -> (f32, f32) {
+    let sys_scale = query_windows_system_scale().max(0.5);
+    let zoom = match manual_scale {
+        None => 1.0,
+        Some(target) => (target / sys_scale).clamp(0.75, 2.5),
+    };
+    // 在 2K/4K 等宽裕屏幕上，默认给足舒展空间；同时当系统倍率 > 1.0 或手动放大时等比联动
+    let (screen_w_px, screen_h_px) = query_primary_screen_px();
+    let max_logical_w = (screen_w_px / sys_scale) * 0.88;
+    let max_logical_h = (screen_h_px / sys_scale) * 0.86;
+
+    // 逻辑窗口尺寸随 zoom 等比放大，同时随系统倍率微调保证高分屏不局促
+    let desired_w = (BASE_WINDOW_W * zoom).min(max_logical_w).max(920.0);
+    let desired_h = (BASE_WINDOW_H * zoom).min(max_logical_h).max(600.0);
+    (desired_w, desired_h)
+}
+
 pub struct CrossSyncApp {
     shared: SharedState,
     cmd_tx: UnboundedSender<UiCommand>,
@@ -85,6 +128,8 @@ pub struct CrossSyncApp {
     was_focused: bool,
     auto_wake_at: Option<std::time::Instant>,
     last_manual_pause_at: Option<std::time::Instant>,
+    last_applied_scale: Option<f32>,
+    last_native_dpi: f32,
 }
 
 impl CrossSyncApp {
@@ -109,6 +154,11 @@ impl CrossSyncApp {
         apply_theme(&cc.egui_ctx, dark_mode);
         apply_dpi_scale(&cc.egui_ctx, manual_scale);
 
+        let native_dpi = cc
+            .egui_ctx
+            .native_pixels_per_point()
+            .unwrap_or_else(query_windows_system_scale);
+
         Self {
             shared,
             cmd_tx,
@@ -123,6 +173,8 @@ impl CrossSyncApp {
             was_focused: true,
             auto_wake_at: None,
             last_manual_pause_at: None,
+            last_applied_scale: manual_scale,
+            last_native_dpi: native_dpi,
         }
     }
 
@@ -159,18 +211,31 @@ fn install_chinese_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn apply_dpi_scale(ctx: &egui::Context, manual_scale: Option<f32>) {
-    match manual_scale {
-        None => {
-            // 跟随系统 DPI（egui 默认 zoom_factor=1.0 时自动乘以 native_pixels_per_point）
-            ctx.set_zoom_factor(1.0_f32);
-        }
-        Some(target_scale) => {
-            let native = ctx.native_pixels_per_point().unwrap_or(1.0_f32).max(0.5_f32);
-            let zoom = (target_scale / native).clamp(0.5_f32, 3.0_f32);
-            ctx.set_zoom_factor(zoom);
-        }
-    }
+fn apply_dpi_scale(ctx: &egui::Context, manual_scale: Option<f32>) -> f32 {
+    let native = ctx
+        .native_pixels_per_point()
+        .unwrap_or_else(query_windows_system_scale)
+        .max(0.5_f32);
+    let zoom = match manual_scale {
+        None => 1.0_f32,
+        Some(target_scale) => (target_scale / native).clamp(0.6_f32, 2.5_f32),
+    };
+    ctx.set_zoom_factor(zoom);
+    zoom
+}
+
+fn resize_window_for_scale(ctx: &egui::Context, manual_scale: Option<f32>) {
+    let zoom = apply_dpi_scale(ctx, manual_scale);
+    let native = ctx
+        .native_pixels_per_point()
+        .unwrap_or_else(query_windows_system_scale)
+        .max(0.5_f32);
+    let (screen_w_px, screen_h_px) = query_primary_screen_px();
+    let max_w = (screen_w_px / native) * 0.88;
+    let max_h = (screen_h_px / native) * 0.86;
+    let w = (BASE_WINDOW_W * zoom).min(max_w).max(920.0);
+    let h = (BASE_WINDOW_H * zoom).min(max_h).max(600.0);
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
 }
 
 fn apply_theme(ctx: &egui::Context, dark: bool) {
@@ -333,7 +398,19 @@ impl eframe::App for CrossSyncApp {
             let g = self.shared.lock().unwrap();
             (g.config.dark_mode, g.config.manual_scale)
         };
-        apply_dpi_scale(ctx, manual_scale);
+        // 监听系统显示倍率变化（如系统修改缩放比例或跨不同 DPI 屏幕拖动）并自动同步窗口大小
+        let current_native = ctx
+            .native_pixels_per_point()
+            .unwrap_or_else(query_windows_system_scale);
+        if (current_native - self.last_native_dpi).abs() > 0.01
+            || manual_scale != self.last_applied_scale
+        {
+            self.last_native_dpi = current_native;
+            self.last_applied_scale = manual_scale;
+            resize_window_for_scale(ctx, manual_scale);
+        } else {
+            apply_dpi_scale(ctx, manual_scale);
+        }
 
         let p = if dark_mode {
             ThemePalette::dark()
@@ -489,7 +566,7 @@ impl eframe::App for CrossSyncApp {
         // 左侧产品导航栏
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(260.0)
+            .exact_width(276.0)
             .frame(
                 egui::Frame::none()
                     .fill(p.bg_sidebar)
@@ -1160,9 +1237,14 @@ impl CrossSyncApp {
                         .strong()
                         .color(p.text_primary),
                 );
-                let native_dpi = ctx.native_pixels_per_point();
+                let native_dpi = ctx
+                    .native_pixels_per_point()
+                    .or_else(|| Some(query_windows_system_scale()));
                 let dpi_hint = match native_dpi {
-                    Some(v) => format!("当前已识别 Windows 系统缩放倍率: {:.0}%", v * 100.0),
+                    Some(v) => format!(
+                        "当前已识别 Windows 显示倍率: {:.0}%（切换倍率时窗口大小也会同步联动）",
+                        v * 100.0
+                    ),
                     None => "未读取到系统 DPI，建议下方手动选择合适倍率".to_string(),
                 };
                 ui.label(egui::RichText::new(dpi_hint).size(11.5).color(p.text_muted));
@@ -1200,8 +1282,9 @@ impl CrossSyncApp {
                                 g.config.manual_scale = opt;
                                 g.config.save();
                             }
-                            apply_dpi_scale(ctx, opt);
-                            self.show_toast(format!("界面缩放已设为: {}", label));
+                            self.last_applied_scale = opt;
+                            resize_window_for_scale(ctx, opt);
+                            self.show_toast(format!("界面与窗口缩放已设为: {}", label));
                         }
                     }
                 });
