@@ -9,7 +9,7 @@ use windows::core::{IInspectable, Interface, GUID, HSTRING, PCWSTR, PROPVARIANT}
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::{IPropertyValue, TypedEventHandler};
 use windows::UI::Notifications::{
-    ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
+    ToastActivatedEventArgs, ToastNotification, ToastNotificationManager, ToastNotificationPriority,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -137,7 +137,7 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// 弹出 Windows 右下角原生通知横幅并写入系统通知中心，支持弹窗内直接回复、标为已读、同步清除或点击拉起主窗口
+/// 弹出 Windows 右下角原生通知横幅并写入系统通知中心，支持高优先级置顶、弹窗内直接回复、标为已读、同步清除或点击拉起主窗口
 pub fn show_phone_notification_toast(
     notif_key: String,
     app_name: &str,
@@ -145,14 +145,18 @@ pub fn show_phone_notification_toast(
     text: &str,
     can_reply: bool,
     can_dismiss: bool,
+    high_priority: bool,
     cmd_tx: UnboundedSender<UiCommand>,
     egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
 ) -> Result<()> {
-    let header = xml_escape(&if title.is_empty() {
+    let header_raw = if title.is_empty() {
         app_name.to_string()
+    } else if title.starts_with(app_name) {
+        title.to_string()
     } else {
         format!("{} · {}", app_name, title)
-    });
+    };
+    let header = xml_escape(&header_raw);
     let body = xml_escape(if text.is_empty() { title } else { text });
     let actions_xml = if can_reply {
         r#"
@@ -178,23 +182,28 @@ pub fn show_phone_notification_toast(
         "#
     };
 
+    let scenario = if high_priority { "urgent" } else { "default" };
     let xml_str = format!(
-        r#"<toast launch="open" scenario="default">
+        r#"<toast launch="open" scenario="{}">
             <visual>
                 <binding template="ToastGeneric">
                     <text>{}</text>
                     <text>{}</text>
                 </binding>
             </visual>
+            <audio src="ms-winsoundevent:Notification.Default" loop="false" />
             {}
         </toast>"#,
-        header, body, actions_xml
+        scenario, header, body, actions_xml
     );
 
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(xml_str))?;
 
     let toast = ToastNotification::CreateToastNotification(&doc)?;
+    if high_priority {
+        let _ = toast.SetPriority(ToastNotificationPriority::High);
+    }
     let key_for_cb = notif_key.clone();
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_sender, args| {

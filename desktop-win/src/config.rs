@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub dark_mode: bool,
@@ -10,6 +14,9 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     /// 收到手机通知时弹出 Windows 原生右下角交互式横幅
     pub native_toast_enabled: bool,
+    /// 使用高优先级 / 紧急通知场景（置顶显示，配合 Windows 优先通知可在请勿打扰时弹出横幅）
+    #[serde(default = "default_true")]
+    pub toast_high_priority: bool,
     /// 非同一局域网 / 移动数据时自动启用 Wi-Fi Direct
     pub auto_wifi_direct: bool,
 }
@@ -21,6 +28,7 @@ impl Default for AppConfig {
             manual_scale: None,
             minimize_to_tray: true,
             native_toast_enabled: true,
+            toast_high_priority: true,
             auto_wifi_direct: true,
         }
     }

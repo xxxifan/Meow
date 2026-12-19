@@ -2167,11 +2167,12 @@ impl CrossSyncApp {
                 );
                 ui.add_space(8.0);
 
-                let (mut min_tray, mut native_toast, mut auto_wfd) = {
+                let (mut min_tray, mut native_toast, mut high_prio, mut auto_wfd) = {
                     let g = self.shared.lock().unwrap();
                     (
                         g.config.minimize_to_tray,
                         g.config.native_toast_enabled,
+                        g.config.toast_high_priority,
                         g.config.auto_wifi_direct,
                     )
                 };
@@ -2209,6 +2210,21 @@ impl CrossSyncApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
+                        ui.label("高优先级通知（置顶与紧急场景）");
+                        ui.label(
+                            egui::RichText::new("设为系统高优先级；如需“请勿打扰”期间也弹横幅，请点击下方按钮将 CrossSync 加入优先通知")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= toggle_switch(ui, &mut high_prio, p).changed();
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
                         ui.label("非同局域网自动启用无线直连（Wi-Fi Direct）");
                         ui.label(
                             egui::RichText::new("手机使用移动数据或处于不同路由器时，自动建立加密直连")
@@ -2225,27 +2241,40 @@ impl CrossSyncApp {
                     let mut g = self.shared.lock().unwrap();
                     g.config.minimize_to_tray = min_tray;
                     g.config.native_toast_enabled = native_toast;
+                    g.config.toast_high_priority = high_prio;
                     g.config.auto_wifi_direct = auto_wfd;
                     g.config.save();
                 }
 
                 ui.add_space(8.0);
-                if ui.button("发送一条本机测试弹窗（验证通知中心）").clicked() {
-                    let ctx_slot = Arc::new(std::sync::Mutex::new(Some(ctx.clone())));
-                    match crate::toast::show_phone_notification_toast(
-                        "local-test".to_string(),
-                        "CrossSync",
-                        "桌面通知测试",
-                        "如果您在右下角看到横幅并在通知中心可见，说明系统原生提醒已就绪",
-                        true,
-                        true,
-                        self.cmd_tx.clone(),
-                        ctx_slot,
-                    ) {
-                        Ok(()) => self.show_toast("已触发 Windows 原生通知弹窗"),
-                        Err(e) => self.show_toast(format!("弹窗失败: {}", e)),
+                ui.horizontal(|ui| {
+                    if ui.button("发送本机测试弹窗").clicked() {
+                        let ctx_slot = Arc::new(std::sync::Mutex::new(Some(ctx.clone())));
+                        match crate::toast::show_phone_notification_toast(
+                            "local-test".to_string(),
+                            "CrossSync",
+                            "桌面通知测试",
+                            "如果您在右下角看到横幅并在通知中心可见，说明系统原生提醒已就绪",
+                            true,
+                            true,
+                            high_prio,
+                            self.cmd_tx.clone(),
+                            ctx_slot,
+                        ) {
+                            Ok(()) => self.show_toast("已触发 Windows 原生通知弹窗"),
+                            Err(e) => self.show_toast(format!("弹窗失败: {}", e)),
+                        }
                     }
-                }
+                    if ui
+                        .button("打开 Windows 优先通知设置（允许勿扰弹窗）")
+                        .on_hover_text("在 Windows 通知设置中点击「设置优先通知」并添加 CrossSync")
+                        .clicked()
+                    {
+                        let _ = std::process::Command::new("explorer")
+                            .arg("ms-settings:notifications")
+                            .spawn();
+                    }
+                });
             });
 
             ui.add_space(10.0);

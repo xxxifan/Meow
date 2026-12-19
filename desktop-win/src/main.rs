@@ -203,8 +203,9 @@ fn spawn_backend_engine(
                                 },
                             );
                         }
-                        g.config.native_toast_enabled
+                        (g.config.native_toast_enabled, g.config.toast_high_priority)
                     };
+                    let (show_toast, high_priority) = show_toast;
                     if show_toast {
                         let tx_cb = cmd_tx_for_toast.clone();
                         let ctx_cb = Arc::clone(&ctx_for_toast);
@@ -215,6 +216,7 @@ fn spawn_backend_engine(
                             &text,
                             can_reply,
                             can_dismiss,
+                            high_priority,
                             tx_cb,
                             ctx_cb,
                         ) {
@@ -659,6 +661,7 @@ fn main() -> Result<()> {
             "CrossSync",
             "桌面通知测试",
             "如果你在右下角看到这条横幅并在通知中心可见，说明原生 Toast 通道已完全打通！",
+            true,
             true,
             true,
             tx,
