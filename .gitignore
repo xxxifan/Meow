@@ -1,0 +1,13 @@
+# Rust / Cargo
+desktop-win/target/
+**/target/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.iml
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,972 @@
+package dev.poc.crosssync
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.ParcelUuid
+import android.util.Base64
+import androidx.core.app.NotificationCompat
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.security.KeyPair
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class SyncSessionService : Service() {
+
+    companion object {
+        const val ACTION_START_FROM_WAKE = "dev.poc.crosssync.START_FROM_WAKE_V2"
+        const val ACTION_CONNECT_LAN_MANUAL = "dev.poc.crosssync.CONNECT_LAN_MANUAL_V2"
+        const val ACTION_CONNECT_BLE_WFD = "dev.poc.crosssync.CONNECT_BLE_WFD_V2"
+        const val ACTION_STOP_TO_STANDBY = "dev.poc.crosssync.STOP_TO_STANDBY_V2"
+        const val ACTION_STOP_TO_DEEP_OFF = "dev.poc.crosssync.STOP_TO_DEEP_OFF_V2"
+        const val ACTION_PUSH_CLIPBOARD = "dev.poc.crosssync.PUSH_CLIPBOARD_V2"
+        const val ACTION_SEND_CHAT = "dev.poc.crosssync.SEND_CHAT_V2"
+
+        const val EXTRA_LAN_IP = "lan_ip"
+        const val EXTRA_LAN_PORT = "lan_port"
+        const val EXTRA_CHAT_TEXT = "chat_text"
+
+        private const val CHANNEL_SESSION = "crosssync_session"
+        private const val CHANNEL_MSG = "crosssync_msg"
+        private const val NOTIF_ID_FOREGROUND = 1001
+        private const val BLE_CHUNK_MAX = 180
+
+        @Volatile
+        private var activeInstance: SyncSessionService? = null
+
+        fun sendOutbound(json: JSONObject) {
+            activeInstance?.enqueueOutboundControl(json)
+        }
+    }
+
+    private data class IncomingFile(
+        val fileName: String,
+        val expectedSize: Long,
+        var received: Long,
+        val expectedSha256: String,
+        val file: File,
+        val out: FileOutputStream
+    )
+
+    private data class SarBuffer(
+        val total: Int,
+        val parts: MutableMap<Int, ByteArray> = HashMap()
+    )
+
+    private val ioExecutor = Executors.newCachedThreadPool()
+    private val tcpWriteExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val tcpConnected = AtomicBoolean(false)
+    private val bleOutSeq = AtomicInteger(1)
+    private val bleSarRx = ConcurrentHashMap<Int, SarBuffer>()
+    private val incomingFiles = ConcurrentHashMap<String, IncomingFile>()
+
+    @Volatile private var tcpSocket: Socket? = null
+    @Volatile private var tcpOut: DataOutputStream? = null
+    @Volatile private var tcpE2ee: E2eeSession? = null
+    @Volatile private var tcpTransportName: String = "LAN"
+
+    @Volatile private var bluetoothGatt: BluetoothGatt? = null
+    @Volatile private var charRx: BluetoothGattCharacteristic? = null
+    @Volatile private var bleE2ee: E2eeSession? = null
+    @Volatile private var pendingBleKeyPair: KeyPair? = null
+    @Volatile private var pendingBleNonce: ByteArray? = null
+    @Volatile private var activeGattScanCb: ScanCallback? = null
+    @Volatile private var wifiDirectNetworkCb: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastSyncedClipSha256: String? = null
+    @Volatile private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private var clipLeaseExpireRunnable: Runnable? = null
+    private var heartbeatRunnable: Runnable? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+        ensureChannels()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP_TO_STANDBY -> {
+                teardownToState("HARDWARE_STANDBY", "android_manual_sleep")
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_TO_DEEP_OFF -> {
+                teardownToState("DEEP_OFF", "android_manual_stop")
+                return START_NOT_STICKY
+            }
+            ACTION_PUSH_CLIPBOARD -> {
+                pushCurrentClipboard()
+                return START_STICKY
+            }
+            ACTION_SEND_CHAT -> {
+                val txt = intent.getStringExtra(EXTRA_CHAT_TEXT)
+                if (!txt.isNullOrBlank()) {
+                    enqueueOutboundControl(JSONObject().apply {
+                        put("type", "ChatMessage")
+                        put("sender", "${Build.MANUFACTURER} ${Build.MODEL}")
+                        put("text", txt)
+                    })
+                }
+                return START_STICKY
+            }
+            ACTION_CONNECT_LAN_MANUAL -> {
+                startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification("正在建立 E2EE 局域网直连..."))
+                val ip = intent.getStringExtra(EXTRA_LAN_IP) ?: return START_NOT_STICKY
+                val port = intent.getIntExtra(EXTRA_LAN_PORT, WakeCrypto.DEFAULT_LAN_PORT)
+                connectEncryptedTcp(ip, port, "LAN", null, fallbackToBleOnFail = true)
+                return START_STICKY
+            }
+            ACTION_CONNECT_BLE_WFD -> {
+                startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification("正在通过 BLE 协商 Wi-Fi Direct..."))
+                discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
+                return START_STICKY
+            }
+            ACTION_START_FROM_WAKE -> {
+                startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification("BLE 硬件唤醒成功，正在极速建立加密通道..."))
+                val lanIp = intent.getStringExtra(EXTRA_LAN_IP)
+                val lanPort = intent.getIntExtra(EXTRA_LAN_PORT, WakeCrypto.DEFAULT_LAN_PORT)
+                if (!lanIp.isNullOrBlank()) {
+                    // 优先 1.5s 尝试同局域网直连；若手机处于移动数据/不同网关，自动回落 BLE 并默认拉起 Wi-Fi Direct！
+                    connectEncryptedTcp(lanIp, lanPort, "LAN", null, fallbackToBleOnFail = true)
+                } else {
+                    discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
+                }
+                return START_STICKY
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun ensureChannels() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_SESSION, "CrossSync 加密会话", NotificationManager.IMPORTANCE_LOW)
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_MSG, "来自 PC 的加密消息", NotificationManager.IMPORTANCE_DEFAULT)
+        )
+    }
+
+    private fun buildSessionNotification(text: String): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_SESSION)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("CrossSync E2EE 互联")
+            .setContentText(text)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateForegroundText(text: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID_FOREGROUND, buildSessionNotification(text))
+    }
+
+    // ==================== 1. 加密 TCP 通道（LAN & Wi-Fi Direct 共用） ====================
+
+    private fun connectEncryptedTcp(
+        hostIp: String,
+        port: Int,
+        transportLabel: String,
+        boundNetwork: Network?,
+        fallbackToBleOnFail: Boolean,
+        reconnectAttempt: Int = 0
+    ) {
+        ioExecutor.execute {
+            var everEstablished = false
+            try {
+                PocState.log("[$transportLabel] 尝试建立 E2EE 直连 -> $hostIp:$port ...")
+                val sock = boundNetwork?.socketFactory?.createSocket() ?: Socket()
+                sock.keepAlive = true
+                sock.tcpNoDelay = true
+                sock.connect(InetSocketAddress(hostIp, port), 1500)
+                sock.soTimeout = 0
+
+                val input = DataInputStream(sock.getInputStream())
+                val output = DataOutputStream(sock.getOutputStream())
+
+                // P-256 ECDH + HMAC-SHA256 双向认证握手
+                val (kp, pubUncompressed) = WakeCrypto.generateEphemeralP256()
+                val nonce = WakeCrypto.randomBytes32()
+                val macHex = WakeCrypto.computeHandshakeMac("CLIENT", pubUncompressed, nonce)
+
+                val init = JSONObject().apply {
+                    put("stage", "ClientInit")
+                    put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}")
+                    put("os_type", "Android ${Build.VERSION.RELEASE}")
+                    put("capabilities", 0x3F)
+                    put("transport", transportLabel)
+                    put("pub_key_b64", Base64.encodeToString(pubUncompressed, Base64.NO_WRAP))
+                    put("nonce_b64", Base64.encodeToString(nonce, Base64.NO_WRAP))
+                    put("mac_hex", macHex)
+                    put("wake_tag", WakeCrypto.currentRollingTagHex())
+                }
+                writeTcpFrame(output, WakeCrypto.FRAME_HANDSHAKE, 0L, init.toString().toByteArray(Charsets.UTF_8))
+
+                val (fkind, _, respPayload) = readTcpFrame(input)
+                if (fkind != WakeCrypto.FRAME_HANDSHAKE) {
+                    throw IllegalStateException("期望握手回复帧，实际=$fkind")
+                }
+                val ack = JSONObject(String(respPayload, Charsets.UTF_8))
+                if (ack.optString("stage") != "ServerAccept") {
+                    throw IllegalStateException("握手被拒: $ack")
+                }
+                val sPub = Base64.decode(ack.getString("pub_key_b64"), Base64.DEFAULT)
+                val sNonce = Base64.decode(ack.getString("nonce_b64"), Base64.DEFAULT)
+                val expectedSMac = WakeCrypto.computeHandshakeMac("SERVER", sPub, sNonce)
+                if (!expectedSMac.equals(ack.getString("mac_hex"), ignoreCase = true)) {
+                    throw SecurityException("服务端 HMAC 认证校验失败，疑似中间人攻击！")
+                }
+
+                val session = WakeCrypto.deriveClientSession(kp, nonce, sPub, sNonce)
+                applyFeatureConfig(ack.optJSONObject("features"))
+
+                // 切换活跃高速加密连接
+                runCatching { tcpSocket?.close() }
+                tcpSocket = sock
+                tcpOut = output
+                tcpE2ee = session
+                tcpTransportName = transportLabel
+                tcpConnected.set(true)
+                everEstablished = true
+                PocState.lastLanEndpoint = "$hostIp:$port"
+
+                val activeState = if (transportLabel == "WIFI_DIRECT") "ACTIVE_WIFI_DIRECT" else "ACTIVE_LAN"
+                PocState.updateState(activeState, transportLabel, true)
+                updateForegroundText("🔒 $transportLabel 端到端加密已连接 ($hostIp)")
+                PocState.log("[$transportLabel] 🔒 P-256 ECDH + AES-256-GCM 双向加密建立成功！")
+
+                startTcpHeartbeat()
+                if (PocState.notificationsMode != "OFF") {
+                    CrossSyncNotificationListenerService.requestBind(this)
+                }
+
+                // 加密读循环
+                while (tcpConnected.get()) {
+                    val (kind, seq, ct) = readTcpFrame(input)
+                    val pt = session.decrypt(seq, ct)
+                    if (kind == WakeCrypto.FRAME_ENC_CONTROL) {
+                        handleInboundControl(transportLabel, String(pt, Charsets.UTF_8))
+                    } else if (kind == WakeCrypto.FRAME_ENC_FILE_CHUNK) {
+                        handleInboundFileChunk(pt)
+                    }
+                }
+            } catch (e: Exception) {
+                PocState.log("[$transportLabel] 连接中断/未连通 (${e.message})")
+                val stillRunning = PocState.lifecycleState != "HARDWARE_STANDBY" &&
+                    PocState.lifecycleState != "DEEP_OFF"
+                if (stillRunning) {
+                    if (everEstablished && transportLabel == "LAN" && reconnectAttempt < 1) {
+                        PocState.log("[LAN] 已建立连接意外断开，1秒后优先尝试原局域网重连...")
+                        mainHandler.postDelayed({
+                            if (PocState.lifecycleState != "HARDWARE_STANDBY" &&
+                                PocState.lifecycleState != "DEEP_OFF" &&
+                                !tcpConnected.get()
+                            ) {
+                                connectEncryptedTcp(hostIp, port, "LAN", null, fallbackToBleOnFail, reconnectAttempt + 1)
+                            }
+                        }, 1000)
+                    } else if (fallbackToBleOnFail) {
+                        PocState.log("[路由] 非同一局域网/网关不可达 -> 切换可连接 BLE 并默认启用 Wi-Fi Direct！")
+                        discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
+                    }
+                }
+            } finally {
+                if (tcpTransportName == transportLabel) {
+                    stopTcpHeartbeat()
+                    tcpConnected.set(false)
+                    runCatching { tcpSocket?.close() }
+                    tcpSocket = null
+                    tcpOut = null
+                    tcpE2ee = null
+                }
+            }
+        }
+    }
+
+    private fun startTcpHeartbeat() {
+        stopTcpHeartbeat()
+        val r = object : Runnable {
+            override fun run() {
+                if (tcpConnected.get()) {
+                    enqueueOutboundControl(JSONObject().apply {
+                        put("type", "Ping")
+                        put("ts_ms", System.currentTimeMillis())
+                    })
+                    mainHandler.postDelayed(this, 25_000L)
+                }
+            }
+        }
+        heartbeatRunnable = r
+        mainHandler.postDelayed(r, 25_000L)
+    }
+
+    private fun stopTcpHeartbeat() {
+        heartbeatRunnable?.let { mainHandler.removeCallbacks(it) }
+        heartbeatRunnable = null
+    }
+
+    private fun writeTcpFrame(out: DataOutputStream, kind: Byte, seq: Long, payload: ByteArray) {
+        synchronized(out) {
+            out.writeInt(9 + payload.size)
+            out.writeByte(kind.toInt())
+            out.writeLong(seq)
+            out.write(payload)
+            out.flush()
+        }
+    }
+
+    private fun readTcpFrame(inp: DataInputStream): Triple<Byte, Long, ByteArray> {
+        val totalLen = inp.readInt()
+        require(totalLen in 9..(16 * 1024 * 1024)) { "非法帧长度: $totalLen" }
+        val kind = inp.readByte()
+        val seq = inp.readLong()
+        val payload = ByteArray(totalLen - 9)
+        inp.readFully(payload)
+        return Triple(kind, seq, payload)
+    }
+
+    // ==================== 2. 可连接 BLE GATT 扫描 + E2EE 握手（彻底修复 WinRT 不可连地址问题） ====================
+
+    @SuppressLint("MissingPermission")
+    private fun discoverConnectableGattAndHandshake(autoRequestWifiDirect: Boolean) {
+        val btMgr = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val scanner = btMgr?.adapter?.bluetoothLeScanner
+        if (scanner == null) {
+            PocState.log("[BLE] 蓝牙不可用，退回 L1")
+            teardownToState("HARDWARE_STANDBY", "ble_unavailable")
+            return
+        }
+
+        stopActiveGattScan()
+        PocState.log("[BLE] 正在扫描 PC 可连接 GATT Service (${WakeCrypto.SERVICE_UUID})...")
+
+        val filter = ScanFilter.Builder()
+            .setServiceUuid(ParcelUuid(WakeCrypto.SERVICE_UUID))
+            .build()
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+
+        val found = AtomicBoolean(false)
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (found.compareAndSet(false, true)) {
+                    stopActiveGattScan()
+                    val addr = result.device.address
+                    PocState.lastPeerAddress = addr
+                    PocState.log("[BLE] 发现可连接 PC GATT ($addr)，200ms 后发起连接...")
+                    // Android 蓝牙栈在 stopScan 后需短暂冷却再 connectGatt，显著规避 status=133
+                    mainHandler.postDelayed({
+                        connectBleGatt(result.device, autoRequestWifiDirect, retryCount = 0)
+                    }, 200)
+                }
+            }
+        }
+        activeGattScanCb = cb
+        scanner.startScan(listOf(filter), settings, cb)
+
+        // 8 秒未扫描到则优雅退回 L1
+        mainHandler.postDelayed({
+            if (!found.get() && !tcpConnected.get() && bluetoothGatt == null) {
+                stopActiveGattScan()
+                PocState.log("[BLE] 扫描 PC GATT 超时，退回 L1 待命")
+                teardownToState("HARDWARE_STANDBY", "gatt_scan_timeout")
+            }
+        }, 8000)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopActiveGattScan() {
+        val cb = activeGattScanCb ?: return
+        activeGattScanCb = null
+        val btMgr = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        runCatching { btMgr?.adapter?.bluetoothLeScanner?.stopScan(cb) }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectBleGatt(device: BluetoothDevice, autoRequestWifiDirect: Boolean, retryCount: Int = 0) {
+        bluetoothGatt?.close()
+        bleE2ee = null
+        bleSarRx.clear()
+        bluetoothGatt = device.connectGatt(
+            this,
+            false,
+            object : BluetoothGattCallback() {
+                override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        PocState.log("[BLE] GATT 已连接，协商 MTU=512...")
+                        gatt.requestMtu(512)
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        PocState.log("[BLE] GATT 已断开 (status=$status, retry=$retryCount)")
+                        val shouldRetry = (status == 133 || status == 257) && retryCount < 2 &&
+                            !tcpConnected.get() &&
+                            PocState.lifecycleState != "HARDWARE_STANDBY" &&
+                            PocState.lifecycleState != "DEEP_OFF"
+                        if (shouldRetry) {
+                            runCatching { gatt.close() }
+                            PocState.log("[BLE] 遇到 Android 经典 status=$status，500ms 后自动第 ${retryCount + 1} 次重连...")
+                            mainHandler.postDelayed({
+                                connectBleGatt(device, autoRequestWifiDirect, retryCount + 1)
+                            }, 500)
+                        } else if (!tcpConnected.get() &&
+                            PocState.lifecycleState != "HARDWARE_STANDBY" &&
+                            PocState.lifecycleState != "DEEP_OFF"
+                        ) {
+                            teardownToState("HARDWARE_STANDBY", "ble_disconnected_$status")
+                        }
+                    }
+                }
+
+                override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                    PocState.log("[BLE] MTU=$mtu，发现服务...")
+                    gatt.discoverServices()
+                }
+
+                override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                    if (status != BluetoothGatt.GATT_SUCCESS) return
+                    val svc = gatt.getService(WakeCrypto.SERVICE_UUID) ?: return
+                    val tx = svc.getCharacteristic(WakeCrypto.CHAR_TX_UUID)
+                    charRx = svc.getCharacteristic(WakeCrypto.CHAR_RX_UUID)
+                    if (tx != null) {
+                        gatt.setCharacteristicNotification(tx, true)
+                        val cccd = tx.getDescriptor(WakeCrypto.CCCD_UUID)
+                        if (cccd != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                                @Suppress("DEPRECATION")
+                                gatt.writeDescriptor(cccd)
+                            }
+                        }
+                        mainHandler.postDelayed({
+                            startBleE2eeHandshake(autoRequestWifiDirect)
+                        }, 300)
+                    }
+                }
+
+                @Deprecated("Deprecated in API 33")
+                override fun onCharacteristicChanged(
+                    gatt: BluetoothGatt,
+                    characteristic: BluetoothGattCharacteristic
+                ) {
+                    @Suppress("DEPRECATION")
+                    val bytes = characteristic.value ?: return
+                    onBleFragmentReceived(bytes, autoRequestWifiDirect)
+                }
+
+                override fun onCharacteristicChanged(
+                    gatt: BluetoothGatt,
+                    characteristic: BluetoothGattCharacteristic,
+                    value: ByteArray
+                ) {
+                    onBleFragmentReceived(value, autoRequestWifiDirect)
+                }
+            },
+            BluetoothDevice.TRANSPORT_LE
+        )
+    }
+
+    private fun startBleE2eeHandshake(autoRequestWifiDirect: Boolean) {
+        val (kp, pubUncompressed) = WakeCrypto.generateEphemeralP256()
+        val nonce = WakeCrypto.randomBytes32()
+        pendingBleKeyPair = kp
+        pendingBleNonce = nonce
+        val macHex = WakeCrypto.computeHandshakeMac("CLIENT", pubUncompressed, nonce)
+
+        val init = JSONObject().apply {
+            put("stage", "ClientInit")
+            put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}")
+            put("os_type", "Android ${Build.VERSION.RELEASE}")
+            put("capabilities", 0x3F)
+            put("transport", "BLE")
+            put("pub_key_b64", Base64.encodeToString(pubUncompressed, Base64.NO_WRAP))
+            put("nonce_b64", Base64.encodeToString(nonce, Base64.NO_WRAP))
+            put("mac_hex", macHex)
+            put("wake_tag", WakeCrypto.currentRollingTagHex())
+        }
+        val payload = init.toString().toByteArray(Charsets.UTF_8)
+        val frame = ByteBuffer.allocate(9 + payload.size)
+            .put(WakeCrypto.FRAME_HANDSHAKE)
+            .putLong(0L)
+            .put(payload)
+            .array()
+
+        PocState.log("[BLE] 发送 P-256 ECDH 加密握手 (autoWiFiDirect=$autoRequestWifiDirect)...")
+        sendBleChunked(frame)
+    }
+
+    private fun onBleFragmentReceived(raw: ByteArray, autoRequestWifiDirect: Boolean) {
+        if (raw.size < 4) return
+        val msgSeq = raw[0].toInt() and 0xFF
+        val idx = raw[1].toInt() and 0xFF
+        val total = raw[2].toInt() and 0xFF
+        val data = raw.copyOfRange(3, raw.size)
+        if (total <= 0 || idx >= total) return
+
+        val buf = bleSarRx.computeIfAbsent(msgSeq) { SarBuffer(total) }
+        buf.parts[idx] = data
+        if (buf.parts.size < buf.total) return
+        bleSarRx.remove(msgSeq)
+
+        val totalBytes = (0 until buf.total).sumOf { buf.parts[it]?.size ?: 0 }
+        val full = ByteArray(totalBytes)
+        var pos = 0
+        for (i in 0 until buf.total) {
+            val part = buf.parts[i] ?: continue
+            System.arraycopy(part, 0, full, pos, part.size)
+            pos += part.size
+        }
+        if (full.size < 9) return
+
+        val kind = full[0]
+        val seq = ByteBuffer.wrap(full, 1, 8).long
+        val payload = full.copyOfRange(9, full.size)
+
+        if (kind == WakeCrypto.FRAME_HANDSHAKE) {
+            runCatching {
+                val ack = JSONObject(String(payload, Charsets.UTF_8))
+                val sPub = Base64.decode(ack.getString("pub_key_b64"), Base64.DEFAULT)
+                val sNonce = Base64.decode(ack.getString("nonce_b64"), Base64.DEFAULT)
+                val expectedSMac = WakeCrypto.computeHandshakeMac("SERVER", sPub, sNonce)
+                if (!expectedSMac.equals(ack.getString("mac_hex"), ignoreCase = true)) {
+                    throw SecurityException("BLE 服务端 HMAC 校验失败")
+                }
+                val kp = pendingBleKeyPair ?: return
+                val cNonce = pendingBleNonce ?: return
+                bleE2ee = WakeCrypto.deriveClientSession(kp, cNonce, sPub, sNonce)
+                applyFeatureConfig(ack.optJSONObject("features"))
+                PocState.updateState("ACTIVE_BLE", "BLE", true)
+                updateForegroundText("🔒 BLE 加密控制面已连接")
+                PocState.log("[BLE] 🔒 BLE P-256 + AES-256-GCM 握手成功！")
+
+                if (PocState.notificationsMode != "OFF") {
+                    CrossSyncNotificationListenerService.requestBind(this)
+                }
+
+                // 非同局域网默认自动请求 Wi-Fi Direct 高速直连！
+                if (autoRequestWifiDirect && !tcpConnected.get()) {
+                    PocState.log("[Wi-Fi Direct] 默认自动向 PC 请求临时 Wi-Fi Direct 热点凭证...")
+                    enqueueOutboundControl(JSONObject().apply {
+                        put("type", "RequestWifiDirect")
+                        put("reason", "not_same_lan_or_cellular")
+                    })
+                }
+            }.onFailure {
+                PocState.log("[BLE] 握手处理失败: ${it.message}")
+            }
+        } else if (kind == WakeCrypto.FRAME_ENC_CONTROL) {
+            runCatching {
+                val sess = bleE2ee ?: return
+                val pt = sess.decrypt(seq, payload)
+                handleInboundControl("BLE", String(pt, Charsets.UTF_8))
+            }.onFailure {
+                PocState.log("[BLE] 解密失败: ${it.message}")
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun sendBleChunked(frame: ByteArray) {
+        val gatt = bluetoothGatt ?: return
+        val rx = charRx ?: return
+        val seq = bleOutSeq.getAndIncrement() and 0xFF
+        val total = ((frame.size + BLE_CHUNK_MAX - 1) / BLE_CHUNK_MAX).coerceAtLeast(1)
+
+        ioExecutor.execute {
+            for (i in 0 until total) {
+                val start = i * BLE_CHUNK_MAX
+                val end = (start + BLE_CHUNK_MAX).coerceAtMost(frame.size)
+                val pkt = ByteArray(3 + (end - start))
+                pkt[0] = seq.toByte()
+                pkt[1] = i.toByte()
+                pkt[2] = total.toByte()
+                System.arraycopy(frame, start, pkt, 3, end - start)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeCharacteristic(rx, pkt, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    @Suppress("DEPRECATION")
+                    rx.value = pkt
+                    @Suppress("DEPRECATION")
+                    gatt.writeCharacteristic(rx)
+                }
+                Thread.sleep(25)
+            }
+        }
+    }
+
+    // ==================== 3. Wi-Fi Direct 自动接入（Android 10+ WifiNetworkSpecifier） ====================
+
+    private fun joinWifiDirectAndConnect(ssid: String, passphrase: String, hostIp: String, port: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            PocState.log("[Wi-Fi Direct] 当前系统低于 Android 10，需手动连接热点 $ssid")
+            return
+        }
+        releaseWifiDirectNetwork()
+        PocState.log("[Wi-Fi Direct] 正在自动连接 PC 临时热点 SSID=$ssid -> $hostIp:$port ...")
+        updateForegroundText("正在接入 Wi-Fi Direct 热点 ($ssid)...")
+
+        val specifier = WifiNetworkSpecifier.Builder()
+            .setSsid(ssid)
+            .setWpa2Passphrase(passphrase)
+            .build()
+
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(specifier)
+            .build()
+
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                PocState.log("[Wi-Fi Direct] 热点接入成功！正在通过专属网卡建立 E2EE 直连...")
+                // 使用 network.socketFactory 直连 Wi-Fi Direct 虚拟网段，不影响手机蜂窝上网
+                connectEncryptedTcp(hostIp, port, "WIFI_DIRECT", network, fallbackToBleOnFail = false)
+            }
+
+            override fun onUnavailable() {
+                PocState.log("[Wi-Fi Direct] 热点连接取消或超时，继续保持 BLE 加密控制面")
+            }
+
+            override fun onLost(network: Network) {
+                PocState.log("[Wi-Fi Direct] 热点链路已释放")
+            }
+        }
+        wifiDirectNetworkCb = cb
+        cm.requestNetwork(req, cb)
+    }
+
+    private fun releaseWifiDirectNetwork() {
+        val cb = wifiDirectNetworkCb ?: return
+        wifiDirectNetworkCb = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    // ==================== 4. 加密出站路由与入站业务处理 ====================
+
+    fun enqueueOutboundControl(json: JSONObject) {
+        val plain = json.toString().toByteArray(Charsets.UTF_8)
+        if (tcpConnected.get()) {
+            val out = tcpOut
+            val sess = tcpE2ee
+            if (out != null && sess != null) {
+                tcpWriteExecutor.execute {
+                    runCatching {
+                        val (seq, ct) = sess.encrypt(plain)
+                        writeTcpFrame(out, WakeCrypto.FRAME_ENC_CONTROL, seq, ct)
+                    }.onFailure {
+                        PocState.log("[$tcpTransportName] 加密发送失败: ${it.message}")
+                    }
+                }
+                return
+            }
+        }
+
+        val bleSess = bleE2ee
+        if (bleSess != null) {
+            runCatching {
+                val (seq, ct) = bleSess.encrypt(plain)
+                val frame = ByteBuffer.allocate(9 + ct.size)
+                    .put(WakeCrypto.FRAME_ENC_CONTROL)
+                    .putLong(seq)
+                    .put(ct)
+                    .array()
+                sendBleChunked(frame)
+            }
+        }
+    }
+
+    private fun handleInboundControl(transport: String, raw: String) {
+        runCatching {
+            val obj = JSONObject(raw)
+            when (val type = obj.optString("type")) {
+                "SessionControl" -> {
+                    val target = obj.optString("target_state", "HARDWARE_STANDBY")
+                    val reason = obj.optString("reason", "")
+                    PocState.log("[$transport] 🔒 收到 PC 后台控制指令 -> $target ($reason)")
+                    teardownToState(target, reason)
+                }
+                "FeatureConfigUpdate" -> {
+                    applyFeatureConfig(obj.optJSONObject("features"))
+                    PocState.log("[$transport] 按需开关更新: 通知=${PocState.notificationsMode}, 剪贴板=${PocState.clipboardMode}")
+                }
+                "P2pCredentials" -> {
+                    val ssid = obj.getString("ssid")
+                    val pass = obj.getString("passphrase")
+                    val ip = obj.getString("host_ip")
+                    val port = obj.optInt("port", WakeCrypto.DEFAULT_LAN_PORT)
+                    PocState.log("[$transport] 🔒 收到加密 Wi-Fi Direct 凭证: SSID=$ssid IP=$ip")
+                    joinWifiDirectAndConnect(ssid, pass, ip, port)
+                }
+                "ClipboardPull" -> {
+                    PocState.log("[$transport] 收到 PC 按需拉取剪贴板")
+                    pushCurrentClipboard()
+                }
+                "ClipboardData" -> {
+                    val text = obj.optString("text", "")
+                    val origin = obj.optString("origin_device", "PC")
+                    if (text.isNotEmpty()) {
+                        lastSyncedClipSha256 = WakeCrypto.sha256Hex(text.toByteArray(Charsets.UTF_8))
+                        mainHandler.post {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("CrossSync", text))
+                            PocState.log("[$transport] 已写入来自 $origin 的加密剪贴板 (${text.length}字)")
+                        }
+                    }
+                }
+                "Ping" -> {
+                    enqueueOutboundControl(JSONObject().apply {
+                        put("type", "Pong")
+                        put("ts_ms", obj.optLong("ts_ms", System.currentTimeMillis()))
+                    })
+                }
+                "Pong" -> { /* 静默保活回执 */ }
+                "NotificationReply" -> {
+                    val key = obj.optString("notif_key")
+                    val reply = obj.optString("reply_text")
+                    val (ok, msg) = CrossSyncNotificationListenerService.replyToNotification(this, key, reply)
+                    PocState.log("[$transport] 远程回复 ($key): ok=$ok ($msg)")
+                    enqueueOutboundControl(JSONObject().apply {
+                        put("type", "NotificationReplyResult")
+                        put("notif_key", key)
+                        put("ok", ok)
+                        put("message", msg)
+                    })
+                }
+                "NotificationDismiss" -> {
+                    val key = obj.optString("notif_key")
+                    CrossSyncNotificationListenerService.dismissNotification(key)
+                    PocState.log("[$transport] 已远程清除通知: $key")
+                }
+                "ChatMessage" -> {
+                    val sender = obj.optString("sender", "PC")
+                    val text = obj.optString("text", "")
+                    PocState.log("[$transport] 🔒 加密消息 [$sender]: $text")
+                    showIncomingMessageNotification(sender, text)
+                }
+                "FileOffer" -> {
+                    val tid = obj.getString("transfer_id")
+                    val fname = File(obj.getString("file_name")).name
+                    val size = obj.getLong("total_size")
+                    val hash = obj.getString("sha256")
+                    val dir = File(
+                        getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir,
+                        "CrossSync"
+                    ).apply { mkdirs() }
+                    val target = File(dir, fname)
+                    incomingFiles[tid] = IncomingFile(fname, size, 0L, hash, target, FileOutputStream(target))
+                    PocState.log("[$transport] 🔒 开始加密接收文件: $fname ($size bytes)")
+                }
+                else -> PocState.log("[$transport] RX $type")
+            }
+        }.onFailure {
+            PocState.log("[$transport] 入站控制解析异常: ${it.message}")
+        }
+    }
+
+    private fun handleInboundFileChunk(plain: ByteArray) {
+        if (plain.size < 2) return
+        val idLen = ((plain[0].toInt() and 0xFF) shl 8) or (plain[1].toInt() and 0xFF)
+        if (plain.size < 2 + idLen) return
+        val tid = String(plain, 2, idLen, Charsets.UTF_8)
+        val inc = incomingFiles[tid] ?: return
+        val dataLen = plain.size - 2 - idLen
+        inc.out.write(plain, 2 + idLen, dataLen)
+        inc.received += dataLen
+        if (inc.received >= inc.expectedSize) {
+            incomingFiles.remove(tid)
+            runCatching { inc.out.close() }
+            val actualHash = WakeCrypto.sha256Hex(inc.file.readBytes())
+            val ok = actualHash.equals(inc.expectedSha256, ignoreCase = true)
+            PocState.log("[文件] 接收完成: ${inc.fileName} -> ${inc.file.absolutePath} (SHA-256=$ok)")
+            showIncomingMessageNotification("CrossSync 文件接收", "${inc.fileName} (${if (ok) "校验通过" else "校验失败"})")
+            enqueueOutboundControl(JSONObject().apply {
+                put("type", "FileComplete")
+                put("transfer_id", tid)
+                put("file_name", inc.fileName)
+                put("ok", ok)
+                put("saved_path", inc.file.absolutePath)
+            })
+        }
+    }
+
+    private fun applyFeatureConfig(feat: JSONObject?) {
+        feat ?: return
+        val notif = feat.optString("notifications_mode", "INTERACTIVE")
+        val clip = feat.optString("clipboard_mode", "ON_DEMAND")
+        val leaseSec = feat.optInt("clipboard_lease_sec", 0)
+        PocState.notificationsMode = notif
+        PocState.clipboardMode = clip
+        if (notif == "OFF") {
+            CrossSyncNotificationListenerService.requestUnbindIfBound()
+        } else if (PocState.lifecycleState.startsWith("ACTIVE")) {
+            CrossSyncNotificationListenerService.requestBind(this)
+        }
+        updateAutoClipboardListener(clip == "AUTO_SESSION", leaseSec)
+    }
+
+    private fun updateAutoClipboardListener(enable: Boolean, leaseSec: Int) {
+        mainHandler.post {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipLeaseExpireRunnable?.let { mainHandler.removeCallbacks(it) }
+            clipLeaseExpireRunnable = null
+
+            clipListener?.let {
+                runCatching { cm.removePrimaryClipChangedListener(it) }
+                clipListener = null
+            }
+
+            if (enable) {
+                val listener = ClipboardManager.OnPrimaryClipChangedListener {
+                    pushCurrentClipboard(skipDuplicate = true)
+                }
+                cm.addPrimaryClipChangedListener(listener)
+                clipListener = listener
+                val ttl = if (leaseSec > 0) leaseSec else 1800
+                PocState.log("[剪贴板] 已开启临时自动同步监听（租约 ${ttl}s 后自动关闭）")
+                val expire = Runnable {
+                    PocState.clipboardMode = "ON_DEMAND"
+                    updateAutoClipboardListener(false, 0)
+                    PocState.log("[剪贴板] 自动同步租约到期，已自动回落按需模式")
+                }
+                clipLeaseExpireRunnable = expire
+                mainHandler.postDelayed(expire, ttl * 1000L)
+            }
+        }
+    }
+
+    private fun pushCurrentClipboard(skipDuplicate: Boolean = false) {
+        mainHandler.post {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip: ClipData? = cm.primaryClip
+            val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                clip?.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) ?: false
+            } else false
+            if (isSensitive) {
+                PocState.log("[剪贴板] 检测到敏感内容（密码），已自动拦截")
+                return@post
+            }
+            val text = clip?.getItemAt(0)?.coerceToText(this)?.toString()
+            if (text.isNullOrEmpty()) {
+                if (!skipDuplicate) {
+                    PocState.log("[剪贴板] 当前无可读文本（Android 10+ 后台读取需前台或授权）")
+                }
+                return@post
+            }
+            val hash = WakeCrypto.sha256Hex(text.toByteArray(Charsets.UTF_8))
+            if (skipDuplicate && hash == lastSyncedClipSha256) {
+                return@post
+            }
+            lastSyncedClipSha256 = hash
+            enqueueOutboundControl(JSONObject().apply {
+                put("type", "ClipboardData")
+                put("origin_device", "${Build.MANUFACTURER} ${Build.MODEL}")
+                put("text", text)
+                put("sha256", hash)
+                put("is_sensitive", false)
+            })
+            PocState.log("[剪贴板] 🔒 已加密发送当前剪贴板 (${text.length} 字符)")
+        }
+    }
+
+    private fun showIncomingMessageNotification(sender: String, text: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val n = NotificationCompat.Builder(this, CHANNEL_MSG)
+            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setContentTitle(sender)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .build()
+        nm.notify((System.currentTimeMillis() % 100000).toInt(), n)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun teardownToState(targetState: String, reason: String) {
+        PocState.log("[退潮] 执行清理 -> $targetState ($reason)")
+        stopTcpHeartbeat()
+        updateAutoClipboardListener(false, 0)
+        stopActiveGattScan()
+        releaseWifiDirectNetwork()
+
+        incomingFiles.values.forEach { runCatching { it.out.close() } }
+        incomingFiles.clear()
+
+        tcpConnected.set(false)
+        runCatching { tcpSocket?.close() }
+        tcpSocket = null
+        tcpOut = null
+        tcpE2ee = null
+
+        runCatching {
+            bluetoothGatt?.disconnect()
+            bluetoothGatt?.close()
+        }
+        bluetoothGatt = null
+        charRx = null
+        bleE2ee = null
+
+        CrossSyncNotificationListenerService.requestUnbindIfBound()
+
+        if (targetState == "DEEP_OFF") {
+            StandbyManager.disableHardwareStandby(this, markDeepOff = true)
+        } else {
+            StandbyManager.enableHardwareStandby(this)
+        }
+
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        activeInstance = null
+        stopActiveGattScan()
+        releaseWifiDirectNetwork()
+        ioExecutor.shutdownNow()
+        tcpWriteExecutor.shutdownNow()
+        super.onDestroy()
+    }
+}

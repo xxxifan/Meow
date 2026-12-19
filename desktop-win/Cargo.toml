@@ -1,0 +1,31 @@
+[package]
+name = "cross-sync-win-poc"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+arboard = "3"
+base64 = "0.22"
+eframe = "0.29"
+hex = "0.4"
+hmac = "0.12"
+local-ip-address = "0.6"
+p256 = { version = "0.13", features = ["ecdh"] }
+rand = "0.8"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+windows = { version = "0.58", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Foundation_Collections",
+    "Security_Credentials",
+    "Storage_Streams",
+] }
