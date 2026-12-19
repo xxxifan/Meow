@@ -122,6 +122,7 @@ class SyncSessionService : Service() {
     private val tcpWriteExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tcpConnected = AtomicBoolean(false)
+    private val isTearingDown = AtomicBoolean(false)
     private val bleOutSeq = AtomicInteger(1)
     private val bleSarRx = ConcurrentHashMap<Int, SarBuffer>()
     private val incomingFiles = ConcurrentHashMap<String, IncomingFile>()
@@ -138,6 +139,8 @@ class SyncSessionService : Service() {
     @Volatile private var pendingBleNonce: ByteArray? = null
     @Volatile private var activeGattScanCb: ScanCallback? = null
     @Volatile private var pendingGattConnectRunnable: Runnable? = null
+    @Volatile private var pendingLanReconnectRunnable: Runnable? = null
+    @Volatile private var bleHandshakeTimeoutRunnable: Runnable? = null
     @Volatile private var wifiDirectNetworkCb: ConnectivityManager.NetworkCallback? = null
     @Volatile private var lastSyncedClipSha256: String? = null
     @Volatile private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
@@ -222,6 +225,8 @@ class SyncSessionService : Service() {
                 return START_STICKY
             }
             ACTION_CONNECT_LAN_MANUAL -> {
+                isTearingDown.set(false)
+                cancelPendingTimers()
                 stopActiveGattScan()
                 PocState.updateState("WAKING", "NONE", false)
                 safeStartForeground("正在建立 E2EE 局域网直连...")
@@ -231,12 +236,16 @@ class SyncSessionService : Service() {
                 return START_STICKY
             }
             ACTION_CONNECT_BLE_WFD -> {
+                isTearingDown.set(false)
+                cancelPendingTimers()
                 PocState.updateState("WAKING", "NONE", false)
                 safeStartForeground("正在通过 BLE 协商 Wi-Fi Direct...")
                 discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
                 return START_STICKY
             }
             ACTION_START_FROM_WAKE -> {
+                isTearingDown.set(false)
+                cancelPendingTimers()
                 stopActiveGattScan()
                 safeStartForeground("BLE 硬件唤醒成功，正在极速建立加密通道...")
                 val lanIp = intent.getStringExtra(EXTRA_LAN_IP)
@@ -361,16 +370,26 @@ class SyncSessionService : Service() {
                 PocState.log("[$transportLabel] 🔒 P-256 ECDH + AES-256-GCM 双向加密建立成功！")
 
                 // 高速加密通道（LAN / Wi-Fi Direct）已就绪：立即停止在途 BLE 扫描并关闭冗余 GATT，杜绝竞态覆盖状态且更省电
+                cancelPendingTimers()
                 closeBleGattOnly()
 
-                // 50 秒读超时：PC 每 20 秒主动下发加密 Ping，既维持息屏不断连，又确保 PC 离线时迅速退出僵尸状态重挂 L1
-                sock.soTimeout = 50_000
+                // 35 秒读超时：PC 每 20 秒主动下发加密 Ping，超过 35 秒无任何帧即判定假死，迅速刷新状态并重连/退潮
+                sock.soTimeout = 35_000
                 // 握手完成，释放息屏唤醒时的短时 CPU WakeLock 以省电
                 releaseShortWakeLock()
 
                 startTcpHeartbeat()
                 if (PocState.notificationsMode != "OFF") {
                     CrossSyncNotificationListenerService.requestBind(this)
+                    mainHandler.postDelayed({
+                        if (tcpConnected.get() &&
+                            PocState.notificationsMode != "OFF" &&
+                            !CrossSyncNotificationListenerService.isBound()
+                        ) {
+                            PocState.log("[通知] 检测到通知监听尚未就绪，自动重试绑定...")
+                            CrossSyncNotificationListenerService.requestBind(this)
+                        }
+                    }, 1500)
                 }
 
                 // 加密读循环
@@ -384,6 +403,10 @@ class SyncSessionService : Service() {
                     }
                 }
             } catch (e: Exception) {
+                if (isTearingDown.get()) {
+                    PocState.log("[$transportLabel] 主动退潮关闭连接，跳过重连")
+                    return@execute
+                }
                 PocState.log("[$transportLabel] 连接中断/未连通 (${e.message})")
                 val stillRunning = PocState.lifecycleState != "HARDWARE_STANDBY" &&
                     PocState.lifecycleState != "DEEP_OFF"
@@ -395,14 +418,19 @@ class SyncSessionService : Service() {
                         PocState.updateState("RECONNECTING", "NONE", false)
                         updateForegroundText("连接已断开，正在尝试重连...")
                         PocState.log("[LAN] 已建立连接意外断开，1秒后优先尝试原局域网重连...")
-                        mainHandler.postDelayed({
-                            if (PocState.lifecycleState != "HARDWARE_STANDBY" &&
+                        pendingLanReconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+                        val retryTask = Runnable {
+                            pendingLanReconnectRunnable = null
+                            if (!isTearingDown.get() &&
+                                PocState.lifecycleState != "HARDWARE_STANDBY" &&
                                 PocState.lifecycleState != "DEEP_OFF" &&
                                 !tcpConnected.get()
                             ) {
                                 connectEncryptedTcp(hostIp, port, "LAN", null, fallbackToBleOnFail, reconnectAttempt + 1)
                             }
-                        }, 1000)
+                        }
+                        pendingLanReconnectRunnable = retryTask
+                        mainHandler.postDelayed(retryTask, 1000)
                     } else if (fallbackToBleOnFail) {
                         PocState.updateState("RECONNECTING", "NONE", false)
                         updateForegroundText("正在通过低功耗蓝牙寻找电脑...")
@@ -423,7 +451,9 @@ class SyncSessionService : Service() {
                     tcpSocket = null
                     tcpOut = null
                     tcpE2ee = null
-                    if (PocState.lifecycleState == "ACTIVE_LAN" || PocState.lifecycleState == "ACTIVE_WIFI_DIRECT") {
+                    if (!isTearingDown.get() &&
+                        (PocState.lifecycleState == "ACTIVE_LAN" || PocState.lifecycleState == "ACTIVE_WIFI_DIRECT")
+                    ) {
                         if (bleE2ee != null) {
                             PocState.updateState("ACTIVE_BLE", "BLE", true)
                         } else {
@@ -546,10 +576,21 @@ class SyncSessionService : Service() {
         runCatching { btMgr?.adapter?.bluetoothLeScanner?.stopScan(cb) }
     }
 
+    private fun cancelPendingTimers() {
+        pendingGattConnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingGattConnectRunnable = null
+        pendingLanReconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingLanReconnectRunnable = null
+        bleHandshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        bleHandshakeTimeoutRunnable = null
+    }
+
     @SuppressLint("MissingPermission")
     private fun closeBleGattOnly() {
         pendingGattConnectRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingGattConnectRunnable = null
+        bleHandshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        bleHandshakeTimeoutRunnable = null
         stopActiveGattScan()
         val gatt = bluetoothGatt
         bluetoothGatt = null
@@ -571,6 +612,19 @@ class SyncSessionService : Service() {
         bluetoothGatt?.close()
         bleE2ee = null
         bleSarRx.clear()
+
+        // BLE 连接 + 握手 6 秒硬超时：防止 PC 退出或丢包导致手机永久卡在“正在重连...”
+        bleHandshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val timeoutTask = Runnable {
+            bleHandshakeTimeoutRunnable = null
+            if (!isTearingDown.get() && !tcpConnected.get() && bleE2ee == null) {
+                PocState.log("[BLE] GATT 连接/握手超时 (6s)，清理并退回 L1 省电待命")
+                teardownToState("HARDWARE_STANDBY", "ble_handshake_timeout")
+            }
+        }
+        bleHandshakeTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, 6000L)
+
         bluetoothGatt = device.connectGatt(
             this,
             false,
@@ -723,6 +777,8 @@ class SyncSessionService : Service() {
                     closeBleGattOnly()
                     return
                 }
+                bleHandshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                bleHandshakeTimeoutRunnable = null
                 bleE2ee = WakeCrypto.deriveClientSession(kp, cNonce, sPub, sNonce)
                 PocState.peerDeviceName = ack.optString("device_name", PocState.peerDeviceName ?: "Windows PC")
                 applyFeatureConfig(ack.optJSONObject("features"))
@@ -1151,6 +1207,10 @@ class SyncSessionService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun teardownToState(targetState: String, reason: String) {
+        // 先置退潮标记与目标状态，再关闭 socket/GATT，彻底杜绝 Socket closed 触发虚假 1 秒重连！
+        isTearingDown.set(true)
+        cancelPendingTimers()
+        PocState.updateState(targetState, "NONE", false)
         PocState.log("[退潮] 执行清理 -> $targetState ($reason)")
         releaseShortWakeLock()
         stopTcpHeartbeat()
@@ -1175,11 +1235,11 @@ class SyncSessionService : Service() {
         charRx = null
         bleE2ee = null
 
-        CrossSyncNotificationListenerService.requestUnbindIfBound()
-
         if (targetState == "DEEP_OFF") {
+            CrossSyncNotificationListenerService.requestUnbindIfBound()
             StandbyManager.disableHardwareStandby(this, markDeepOff = true)
         } else {
+            // L1 硬件待机时不反复 unbind 通知服务（非活跃直接 return，零网络零耗电），避免 Android 15 节流导致重连后漏通知
             StandbyManager.enableHardwareStandby(this)
         }
 

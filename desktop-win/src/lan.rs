@@ -250,8 +250,9 @@ async fn handle_tcp_client(
         ts.peer_addr = Some(peer_str.clone());
     }
 
-    // 独立加密写任务
+    // 独立加密写任务（写失败立刻通知读循环退出，杜绝半开僵尸连接假在线）
     let sess_w = Arc::clone(&session_arc);
+    let (write_dead_tx, mut write_dead_rx) = tokio::sync::oneshot::channel::<()>();
     let write_task = tokio::spawn(async move {
         while let Some(pkt) = out_rx.recv().await {
             let (kind, plain) = match pkt {
@@ -274,6 +275,7 @@ async fn handle_tcp_client(
             };
             if let Ok((seq, ct)) = enc {
                 if write_frame(&mut writer, kind, seq, &ct).await.is_err() {
+                    let _ = write_dead_tx.send(());
                     break;
                 }
             }
@@ -300,11 +302,34 @@ async fn handle_tcp_client(
         }
     });
 
-    // 读与解密循环（支持加密控制消息 + 加密文件块落盘）
+    // 读与解密循环（45s 无任何数据/心跳即判定假死，或写任务报错立刻退出，彻底消灭假在线）
     let mut incoming_files: HashMap<String, IncomingFile> = HashMap::new();
     let download_dir = shared.lock().unwrap().download_dir.clone();
 
-    while let Ok((fkind, seq, ct)) = read_frame(&mut reader).await {
+    loop {
+        let frame_res = tokio::select! {
+            _ = &mut write_dead_rx => {
+                shared.lock().unwrap().push_log(format!(
+                    "[{}] 检测到写入失败，主动清理失效连接",
+                    effective_transport
+                ));
+                break;
+            }
+            res = tokio::time::timeout(std::time::Duration::from_secs(45), read_frame(&mut reader)) => {
+                match res {
+                    Ok(Ok(frame)) => frame,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        shared.lock().unwrap().push_log(format!(
+                            "[{}] 45 秒未收到手机心跳，主动断开僵尸连接并刷新状态",
+                            effective_transport
+                        ));
+                        break;
+                    }
+                }
+            }
+        };
+        let (fkind, seq, ct) = frame_res;
         let plain = {
             let mut s = session_arc.lock().await;
             match s.decrypt(seq, &ct) {

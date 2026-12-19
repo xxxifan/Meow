@@ -24,7 +24,10 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
         private val replyHandles = ConcurrentHashMap<String, ReplyHandle>()
         private val syncedNotifKeys = ConcurrentHashMap.newKeySet<String>()
 
+        fun isBound(): Boolean = instance != null
+
         fun requestBind(context: Context) {
+            if (instance != null) return
             runCatching {
                 requestRebind(
                     ComponentName(context, CrossSyncNotificationListenerService::class.java)
@@ -81,14 +84,14 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         instance = this
-        // 如果当前并未处于 L0 活跃态（例如刚开机或休眠态），立刻主动解绑保持零后台！
-        val active = PocState.lifecycleState.startsWith("ACTIVE")
-        if (!active) {
-            PocState.log("[通知] 非活跃态自动解绑通知服务")
+        // 仅在彻底关闭(DEEP_OFF)或用户关闭通知同步时解绑；L1 低功耗待机时保持系统轻钩子就绪，避免三星/Android 15 频繁 unbind/rebind 导致系统节流收不到通知
+        if (PocState.lifecycleState == "DEEP_OFF" || PocState.notificationsMode == "OFF") {
+            PocState.log("[通知] 彻底关闭/已暂停通知，自动解绑通知服务")
             requestUnbind()
         } else {
-            PocState.log("[通知] 通知监听已按需绑定上线")
+            PocState.log("[通知] 通知监听已绑定就绪")
         }
+        PocState.notifyUi()
     }
 
     override fun onListenerDisconnected() {
@@ -96,6 +99,7 @@ class CrossSyncNotificationListenerService : NotificationListenerService() {
         instance = null
         replyHandles.clear()
         syncedNotifKeys.clear()
+        PocState.notifyUi()
     }
 
     private fun isSystemOrVendorApp(pkg: String): Boolean {

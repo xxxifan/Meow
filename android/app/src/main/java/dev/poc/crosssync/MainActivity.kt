@@ -442,8 +442,16 @@ class MainActivity : AppCompatActivity() {
             .build()
 
         nm.notify(notifId, notif)
+        val listenerReady = CrossSyncNotificationListenerService.isBound()
+        if (!listenerReady && hasNotificationListenerAccess()) {
+            CrossSyncNotificationListenerService.requestBind(this)
+        }
         val hint = if (PocState.lifecycleState.startsWith("ACTIVE") && PocState.notificationsMode != "OFF") {
-            "已发起测试通知 #$testNotifSeq，请查看 Windows 弹窗与界面提醒"
+            if (listenerReady) {
+                "已发起测试通知 #$testNotifSeq，请查看 Windows 弹窗与界面提醒"
+            } else {
+                "已发起测试通知 #$testNotifSeq（通知监听正在重新绑定，请 1 秒后再试一次）"
+            }
         } else {
             "已发起本机测试通知 #$testNotifSeq（当前未连接或通知同步已关闭）"
         }
@@ -564,7 +572,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val sysFilterStr = if (PocState.ignoreSystemNotifications) " · 已过滤系统通知" else ""
-        tvSyncSummary.text = "通知同步：$notifStr$sysFilterStr\n剪贴板策略：$clipStr"
+        val listenerBindStr = if (CrossSyncNotificationListenerService.isBound()) "已就绪" else "等待绑定"
+        tvSyncSummary.text = "通知同步：$notifStr（监听:$listenerBindStr）$sysFilterStr\n剪贴板策略：$clipStr"
 
         // 5. 若最新拿到了 PC IP 则同步保存到偏好
         val latestIp = PocState.lastLanEndpoint?.substringBefore(":")
