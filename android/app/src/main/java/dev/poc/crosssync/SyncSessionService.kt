@@ -158,6 +158,7 @@ class SyncSessionService : Service() {
                 return START_STICKY
             }
             ACTION_CONNECT_LAN_MANUAL -> {
+                PocState.updateState("WAKING", "NONE", false)
                 startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification("正在建立 E2EE 局域网直连..."))
                 val ip = intent.getStringExtra(EXTRA_LAN_IP) ?: return START_NOT_STICKY
                 val port = intent.getIntExtra(EXTRA_LAN_PORT, WakeCrypto.DEFAULT_LAN_PORT)
@@ -165,6 +166,7 @@ class SyncSessionService : Service() {
                 return START_STICKY
             }
             ACTION_CONNECT_BLE_WFD -> {
+                PocState.updateState("WAKING", "NONE", false)
                 startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification("正在通过 BLE 协商 Wi-Fi Direct..."))
                 discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
                 return START_STICKY

@@ -52,6 +52,9 @@ class MainActivity : AppCompatActivity() {
 
     private var suppressSwitchEvent = false
     private var lastRenderedChatCount = -1
+    private var isForegroundResumed = false
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var autoConnectRunnable: Runnable? = null
 
     private val prefs by lazy { getSharedPreferences("crosssync_prefs", Context.MODE_PRIVATE) }
 
@@ -247,12 +250,56 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isForegroundResumed = true
         refreshUi()
+        scheduleAutoConnectOnResume()
+    }
+
+    override fun onPause() {
+        isForegroundResumed = false
+        cancelPendingAutoConnect()
+        super.onPause()
     }
 
     override fun onDestroy() {
+        cancelPendingAutoConnect()
         PocState.removeListener(stateListener)
         super.onDestroy()
+    }
+
+    private fun cancelPendingAutoConnect() {
+        autoConnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoConnectRunnable = null
+    }
+
+    private fun scheduleAutoConnectOnResume() {
+        cancelPendingAutoConnect()
+        if (!hasBluetoothPerms()) return
+        val disconnected = PocState.lifecycleState == "HARDWARE_STANDBY" ||
+            PocState.lifecycleState == "DEEP_OFF"
+        if (!disconnected) return
+
+        val task = Runnable {
+            if (!isForegroundResumed || isFinishing) return@Runnable
+            val stillDisconnected = PocState.lifecycleState == "HARDWARE_STANDBY" ||
+                PocState.lifecycleState == "DEEP_OFF"
+            if (!stillDisconnected) return@Runnable
+
+            val savedIp = prefs.getString("pc_ip", "192.168.1.51")?.trim().orEmpty()
+            PocState.log("[自动连接] 页面恢复后检测到断开，1秒缓冲完成，自动发起加密连接...")
+            val i = Intent(this, SyncSessionService::class.java).apply {
+                action = if (savedIp.isNotEmpty()) {
+                    SyncSessionService.ACTION_CONNECT_LAN_MANUAL
+                } else {
+                    SyncSessionService.ACTION_CONNECT_BLE_WFD
+                }
+                putExtra(SyncSessionService.EXTRA_LAN_IP, savedIp)
+                putExtra(SyncSessionService.EXTRA_LAN_PORT, WakeCrypto.DEFAULT_LAN_PORT)
+            }
+            ContextCompat.startForegroundService(this, i)
+        }
+        autoConnectRunnable = task
+        mainHandler.postDelayed(task, 1000L)
     }
 
     private fun hasBluetoothPerms(): Boolean {

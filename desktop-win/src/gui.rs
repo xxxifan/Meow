@@ -82,6 +82,9 @@ pub struct CrossSyncApp {
     clipboard_mode: String,
     show_advanced_logs: bool,
     toast_msg: Option<(String, std::time::Instant)>,
+    was_focused: bool,
+    auto_wake_at: Option<std::time::Instant>,
+    last_manual_pause_at: Option<std::time::Instant>,
 }
 
 impl CrossSyncApp {
@@ -117,6 +120,9 @@ impl CrossSyncApp {
             clipboard_mode,
             show_advanced_logs: false,
             toast_msg: None,
+            was_focused: true,
+            auto_wake_at: None,
+            last_manual_pause_at: None,
         }
     }
 
@@ -278,9 +284,48 @@ impl eframe::App for CrossSyncApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             let minimize = self.shared.lock().unwrap().config.minimize_to_tray;
             if minimize && !self.allow_real_exit.load(Ordering::SeqCst) {
+                self.was_focused = false;
+                self.auto_wake_at = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 return;
+            }
+        }
+
+        // 窗口恢复前台焦点时，若当前处于断开/暂停态，延迟 1 秒自动开启连接（让用户看清状态变化）
+        let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        if is_focused && !self.was_focused {
+            let (disconnected, wake_active, pending_off) = {
+                let g = self.shared.lock().unwrap();
+                (
+                    g.active_transport == "NONE",
+                    g.wake_beacon_active,
+                    g.pending_deep_off,
+                )
+            };
+            let recently_paused = self
+                .last_manual_pause_at
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
+                .unwrap_or(false);
+            if disconnected && !wake_active && !pending_off && !recently_paused {
+                self.auto_wake_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                self.show_toast("窗口已恢复，1 秒后自动连接手机...");
+            }
+        }
+        self.was_focused = is_focused;
+
+        if let Some(target_at) = self.auto_wake_at {
+            if std::time::Instant::now() >= target_at {
+                self.auto_wake_at = None;
+                let should_wake = {
+                    let g = self.shared.lock().unwrap();
+                    g.active_transport == "NONE" && !g.wake_beacon_active && !g.pending_deep_off
+                };
+                if should_wake {
+                    let _ = self.cmd_tx.send(UiCommand::StartWake);
+                    self.show_toast("已自动开启唤醒连接");
+                }
             }
         }
 
@@ -418,6 +463,8 @@ impl eframe::App for CrossSyncApp {
                             .on_hover_text("后台常驻托盘，手机来通知时仍在右下角弹窗提醒")
                             .clicked()
                         {
+                            self.was_focused = false;
+                            self.auto_wake_at = None;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         }
                         let theme_label = if dark_mode { "浅色" } else { "深色" };
@@ -555,6 +602,8 @@ impl CrossSyncApp {
                     .add_sized([ui.available_width(), 34.0], pause_btn)
                     .clicked()
                 {
+                    self.auto_wake_at = None;
+                    self.last_manual_pause_at = Some(std::time::Instant::now());
                     let _ = self.cmd_tx.send(UiCommand::SleepPhone);
                     self.show_toast("已暂停连接，手机已退回省电待机");
                 }
