@@ -371,6 +371,44 @@ fn spawn_backend_engine(
                     transport: tr,
                     detail,
                 } => {
+                    if state == "HARDWARE_STANDBY"
+                        || state == "DEEP_OFF"
+                        || state == "DISCONNECTED"
+                    {
+                        // 手机端主动断开/暂停：1ms 内同步更新电脑 UI、释放 TCP、停掉 Wi-Fi Direct 热点，且不再自动广播重复唤醒
+                        {
+                            let mut ts = tcp_in.lock().await;
+                            ts.active_tx = None;
+                            ts.transport_name = "NONE".to_string();
+                            ts.peer_addr = None;
+                        }
+                        wd_in.lock().unwrap().stop_go();
+                        if let Ok(mut b) = ble_in.lock() {
+                            if let Some(ble) = b.as_mut() {
+                                if ble.is_wake_beacon_active() {
+                                    ble.stop_wake_beacon();
+                                }
+                            }
+                        }
+                        {
+                            let mut g = shared_in.lock().unwrap();
+                            g.active_transport = "NONE".to_string();
+                            g.e2ee_established = false;
+                            g.wifi_direct = None;
+                            g.pending_deep_off = false;
+                            g.phone_state = if state == "DEEP_OFF" {
+                                "手机已关闭待机".to_string()
+                            } else {
+                                "手机已主动暂停（省电待机）".to_string()
+                            };
+                            g.push_log(format!(
+                                "[主动断开 <- {}] 手机已主动切换至 {} ({})，电脑端已同步断开",
+                                transport, state, detail
+                            ));
+                        }
+                        continue;
+                    }
+
                     let should_deep_off = {
                         let mut g = shared_in.lock().unwrap();
                         if state == "CONNECTED" {

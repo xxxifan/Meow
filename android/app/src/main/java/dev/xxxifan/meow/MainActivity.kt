@@ -337,7 +337,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleAutoConnectOnResume() {
         cancelPendingAutoConnect()
-        if (!hasBluetoothPerms()) return
+        // 仅在蓝牙与通知权限全部授予完毕后再自动连接，避免初次配置权限中途抢跑连接
+        if (!hasBluetoothPerms() || !hasNotificationListenerAccess()) return
         val disconnected = PocState.lifecycleState == "HARDWARE_STANDBY" ||
             PocState.lifecycleState == "DEEP_OFF"
         if (!disconnected) return

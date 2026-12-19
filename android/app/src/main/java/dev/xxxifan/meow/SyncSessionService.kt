@@ -302,7 +302,8 @@ class SyncSessionService : Service() {
         transportLabel: String,
         boundNetwork: Network?,
         fallbackToBleOnFail: Boolean,
-        reconnectAttempt: Int = 0
+        reconnectAttempt: Int = 0,
+        requestWfdOnFail: Boolean = false
     ) {
         ioExecutor.execute {
             var everEstablished = false
@@ -436,6 +437,14 @@ class SyncSessionService : Service() {
                         updateForegroundText("正在通过低功耗蓝牙寻找电脑...")
                         PocState.log("[路由] 非同一局域网/网关不可达 -> 切换可连接 BLE 并默认启用 Wi-Fi Direct！")
                         discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
+                    } else if (requestWfdOnFail && bleE2ee != null) {
+                        PocState.updateState("ACTIVE_BLE", "BLE", true)
+                        updateForegroundText("同局域网不可达，正在请求 Wi-Fi Direct...")
+                        PocState.log("[Wi-Fi Direct] 局域网直连不可达 -> 自动向 PC 请求临时 Wi-Fi Direct 热点凭证...")
+                        enqueueOutboundControl(JSONObject().apply {
+                            put("type", "RequestWifiDirect")
+                            put("reason", "not_same_lan_or_cellular")
+                        })
                     } else if (bleE2ee != null) {
                         PocState.updateState("ACTIVE_BLE", "BLE", true)
                         updateForegroundText("已切回低功耗蓝牙加密连接")
@@ -790,8 +799,20 @@ class SyncSessionService : Service() {
                     MeowNotificationListenerService.requestBind(this)
                 }
 
-                // 非同局域网默认自动请求 Wi-Fi Direct 高速直连！
-                if (autoRequestWifiDirect && !tcpConnected.get()) {
+                // 若服务端在 BLE 握手回执中给出了 LAN IP，优先 1.5s 尝试同局域网直连，避免同局域网下无谓拉起 Wi-Fi Direct
+                val serverLanIp = ack.optString("lan_ip", "").takeIf { it.isNotBlank() && it != "null" }
+                val serverLanPort = ack.optInt("lan_port", WakeCrypto.DEFAULT_LAN_PORT)
+                if (!tcpConnected.get() && !serverLanIp.isNullOrBlank()) {
+                    PocState.log("[路由] 从 BLE 握手获取 PC 局域网地址 $serverLanIp:$serverLanPort，优先尝试同局域网直连...")
+                    connectEncryptedTcp(
+                        serverLanIp,
+                        serverLanPort,
+                        "LAN",
+                        null,
+                        fallbackToBleOnFail = false,
+                        requestWfdOnFail = autoRequestWifiDirect
+                    )
+                } else if (autoRequestWifiDirect && !tcpConnected.get()) {
                     PocState.log("[Wi-Fi Direct] 默认自动向 PC 请求临时 Wi-Fi Direct 热点凭证...")
                     enqueueOutboundControl(JSONObject().apply {
                         put("type", "RequestWifiDirect")
@@ -1205,46 +1226,109 @@ class SyncSessionService : Service() {
         nm.notify((System.currentTimeMillis() % 100000).toInt(), n)
     }
 
+    /**
+     * 优雅告别：主动断开前先把加密 StateReport 同步发出并 flush，确保 PC 端（即便在 Wi-Fi Direct 下）毫秒级感知断开！
+     */
+    private fun sendGoodbyeAndThen(targetState: String, reason: String, onDone: () -> Unit) {
+        val goodbyeJson = JSONObject().apply {
+            put("type", "StateReport")
+            put("state", targetState)
+            put("transport", PocState.activeTransport)
+            put("detail", reason)
+        }
+        val plain = goodbyeJson.toString().toByteArray(Charsets.UTF_8)
+
+        // 优先走当前活跃 TCP 通道同步写出并 flush（最长阻塞 250ms 绝不卡 UI）
+        val out = tcpOut
+        val sess = tcpE2ee
+        if (tcpConnected.get() && out != null && sess != null) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            tcpWriteExecutor.execute {
+                runCatching {
+                    val (seq, ct) = sess.encrypt(plain)
+                    writeTcpFrame(out, WakeCrypto.FRAME_ENC_CONTROL, seq, ct)
+                }
+                latch.countDown()
+            }
+            ioExecutor.execute {
+                runCatching { latch.await(250, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                // 给对端网卡留出极短传输窗口再拆 Wi-Fi Direct / socket
+                runCatching { Thread.sleep(80) }
+                mainHandler.post { onDone() }
+            }
+            return
+        }
+
+        // 若当前仅在 BLE 加密通道上，经 BLE 通知后再清理
+        val bleSess = bleE2ee
+        if (bleSess != null) {
+            runCatching {
+                val (seq, ct) = bleSess.encrypt(plain)
+                val frame = ByteBuffer.allocate(9 + ct.size)
+                    .put(WakeCrypto.FRAME_ENC_CONTROL)
+                    .putLong(seq)
+                    .put(ct)
+                    .array()
+                sendBleChunked(frame)
+            }
+            mainHandler.postDelayed({ onDone() }, 120)
+            return
+        }
+
+        onDone()
+    }
+
     @SuppressLint("MissingPermission")
     private fun teardownToState(targetState: String, reason: String) {
-        // 先置退潮标记与目标状态，再关闭 socket/GATT，彻底杜绝 Socket closed 触发虚假 1 秒重连！
+        // 先置退潮标记与目标状态，取消挂起任务，彻底杜绝 Socket closed 触发虚假 1 秒重连！
         isTearingDown.set(true)
         cancelPendingTimers()
+        val shouldNotifyPeer = reason.startsWith("android_") && (tcpConnected.get() || bleE2ee != null)
         PocState.updateState(targetState, "NONE", false)
         PocState.log("[退潮] 执行清理 -> $targetState ($reason)")
         releaseShortWakeLock()
         stopTcpHeartbeat()
         updateAutoClipboardListener(false, 0)
         stopActiveGattScan()
-        releaseWifiDirectNetwork()
 
-        incomingFiles.values.forEach { runCatching { it.out.close() } }
-        incomingFiles.clear()
+        val finishCleanup = {
+            releaseWifiDirectNetwork()
 
-        tcpConnected.set(false)
-        runCatching { tcpSocket?.close() }
-        tcpSocket = null
-        tcpOut = null
-        tcpE2ee = null
+            incomingFiles.values.forEach { runCatching { it.out.close() } }
+            incomingFiles.clear()
 
-        runCatching {
-            bluetoothGatt?.disconnect()
-            bluetoothGatt?.close()
+            tcpConnected.set(false)
+            runCatching { tcpSocket?.close() }
+            tcpSocket = null
+            tcpOut = null
+            tcpE2ee = null
+
+            runCatching {
+                bluetoothGatt?.disconnect()
+                bluetoothGatt?.close()
+            }
+            bluetoothGatt = null
+            charRx = null
+            bleE2ee = null
+
+            if (targetState == "DEEP_OFF") {
+                MeowNotificationListenerService.requestUnbindIfBound()
+                StandbyManager.disableHardwareStandby(this, markDeepOff = true)
+            } else {
+                // L1 硬件待机时不反复 unbind 通知服务（非活跃直接 return，零网络零耗电），避免 Android 15 节流导致重连后漏通知
+                StandbyManager.enableHardwareStandby(this)
+            }
+
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
-        bluetoothGatt = null
-        charRx = null
-        bleE2ee = null
 
-        if (targetState == "DEEP_OFF") {
-            MeowNotificationListenerService.requestUnbindIfBound()
-            StandbyManager.disableHardwareStandby(this, markDeepOff = true)
+        if (shouldNotifyPeer) {
+            PocState.log("[退潮] 先向电脑端发送主动断开通知，再关闭链路...")
+            sendGoodbyeAndThen(targetState, reason, finishCleanup)
         } else {
-            // L1 硬件待机时不反复 unbind 通知服务（非活跃直接 return，零网络零耗电），避免 Android 15 节流导致重连后漏通知
-            StandbyManager.enableHardwareStandby(this)
+            finishCleanup()
         }
-
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     override fun onDestroy() {

@@ -384,7 +384,21 @@ async fn handle_tcp_client(
                         ));
                     }
                 }
+                let is_peer_goodbye = matches!(
+                    &msg,
+                    ControlMessage::StateReport { state, .. }
+                        if state == "HARDWARE_STANDBY"
+                            || state == "DEEP_OFF"
+                            || state == "DISCONNECTED"
+                );
                 let _ = inbound_tx.send((effective_transport.clone(), msg));
+                if is_peer_goodbye {
+                    shared.lock().unwrap().push_log(format!(
+                        "[{}] 收到手机主动断开通知，立即关闭当前连接",
+                        effective_transport
+                    ));
+                    break;
+                }
             }
         } else if fkind == FRAME_ENC_FILE_CHUNK && plain.len() >= 2 {
             let id_len = u16::from_be_bytes([plain[0], plain[1]]) as usize;
