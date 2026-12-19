@@ -24,6 +24,7 @@ use windows::Win32::UI::Shell::{IShellLinkW, SetCurrentProcessExplicitAppUserMod
 const APP_AUMID: &str = "CrossSync.Desktop";
 
 /// 创建/更新开始菜单快捷方式并写入 System.AppUserModel.ID，这是 Windows 10/11 非打包 Win32 程序弹出原生 Toast 并进入通知中心的硬性要求
+/// 必须在独立子线程中初始化/反初始化 COM，绝不污染主 GUI 线程的 STA / OleInitialize 状态
 fn ensure_start_menu_shortcut() -> Result<()> {
     let appdata = std::env::var("APPDATA")?;
     let exe_path = std::env::current_exe()?;
@@ -39,38 +40,49 @@ fn ensure_start_menu_shortcut() -> Result<()> {
         .join("Programs")
         .join("CrossSync.lnk");
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        let exe_h = HSTRING::from(exe_path.to_string_lossy().as_ref());
-        let dir_h = HSTRING::from(exe_dir.to_string_lossy().as_ref());
-        let desc_h = HSTRING::from("CrossSync 跨端低功耗加密互联");
+    std::thread::spawn(move || -> Result<()> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let need_uninit = hr.is_ok();
+            let res = (|| -> Result<()> {
+                let shell_link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                let exe_h = HSTRING::from(exe_path.to_string_lossy().as_ref());
+                let dir_h = HSTRING::from(exe_dir.to_string_lossy().as_ref());
+                let desc_h = HSTRING::from("CrossSync 跨端低功耗加密互联");
 
-        shell_link.SetPath(PCWSTR(exe_h.as_ptr()))?;
-        shell_link.SetWorkingDirectory(PCWSTR(dir_h.as_ptr()))?;
-        shell_link.SetDescription(PCWSTR(desc_h.as_ptr()))?;
+                shell_link.SetPath(PCWSTR(exe_h.as_ptr()))?;
+                shell_link.SetWorkingDirectory(PCWSTR(dir_h.as_ptr()))?;
+                shell_link.SetDescription(PCWSTR(desc_h.as_ptr()))?;
 
-        // 写入 PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid=5
-        let prop_store: IPropertyStore = shell_link.cast()?;
-        let pkey_aumid = PROPERTYKEY {
-            fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
-            pid: 5,
-        };
-        let prop_val = PROPVARIANT::from(APP_AUMID);
-        prop_store.SetValue(&pkey_aumid, &prop_val)?;
-        prop_store.Commit()?;
+                // 写入 PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid=5
+                let prop_store: IPropertyStore = shell_link.cast()?;
+                let pkey_aumid = PROPERTYKEY {
+                    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+                    pid: 5,
+                };
+                let prop_val = PROPVARIANT::from(APP_AUMID);
+                prop_store.SetValue(&pkey_aumid, &prop_val)?;
+                prop_store.Commit()?;
 
-        let persist_file: IPersistFile = shell_link.cast()?;
-        let lnk_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
-        persist_file.Save(PCWSTR(lnk_h.as_ptr()), true)?;
-    }
-    Ok(())
+                let persist_file: IPersistFile = shell_link.cast()?;
+                let lnk_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
+                persist_file.Save(PCWSTR(lnk_h.as_ptr()), true)?;
+                Ok(())
+            })();
+            if need_uninit {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+            res
+        }
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("shortcut thread panicked"))?
 }
 
 /// 注册当前用户级 AUMID + 开始菜单快捷方式（无需管理员权限），确保 Windows 11 原生弹窗与右下角通知中心 100% 可用
 pub fn init_toast_aumid() {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let aumid_w = HSTRING::from(APP_AUMID);
         let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(aumid_w.as_ptr()));
 
@@ -136,10 +148,6 @@ pub fn show_phone_notification_toast(
     cmd_tx: UnboundedSender<UiCommand>,
     egui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
 ) -> Result<()> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-
     let header = xml_escape(&if title.is_empty() {
         app_name.to_string()
     } else {
