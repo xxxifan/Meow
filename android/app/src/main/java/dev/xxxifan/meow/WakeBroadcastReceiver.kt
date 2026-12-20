@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 
 class WakeBroadcastReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        PocState.initLogging(context.applicationContext)
         val results: ArrayList<ScanResult>? =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableArrayListExtra(

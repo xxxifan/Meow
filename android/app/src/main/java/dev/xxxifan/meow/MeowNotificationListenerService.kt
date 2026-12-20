@@ -83,6 +83,7 @@ class MeowNotificationListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        PocState.initLogging(applicationContext)
         instance = this
         // 仅在彻底关闭(DEEP_OFF)或用户关闭通知同步时解绑；L1 低功耗待机时保持系统轻钩子就绪，避免三星/Android 15 频繁 unbind/rebind 导致系统节流收不到通知
         if (PocState.lifecycleState == "DEEP_OFF" || PocState.notificationsMode == "OFF") {

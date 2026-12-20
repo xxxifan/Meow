@@ -3,6 +3,7 @@
 mod app_state;
 mod ble;
 mod capabilities;
+mod clipboard_win;
 mod config;
 mod crypto;
 mod gui;
@@ -19,7 +20,10 @@ use ble::BleServer;
 use capabilities::LocalCapabilities;
 use config::AppConfig;
 use crypto::{compute_handshake_mac, sha256_hex, verify_rolling_tag, EphemeralKeyPair};
-use lan::{send_tcp_control, send_tcp_file, start_tcp_server, SharedTcpState, TcpConnState};
+use lan::{
+    send_tcp_control, send_tcp_file, send_tcp_file_bytes, start_tcp_server, SharedTcpState,
+    TcpConnState,
+};
 use protocol::{
     build_ble_wake_payload_v2, ControlMessage, HandshakeMessage, DEFAULT_LAN_PORT,
     FRAME_ENC_CONTROL, FRAME_HANDSHAKE,
@@ -143,6 +147,67 @@ fn spawn_backend_engine(
                     let _ = b.rotate_wake_beacon_if_needed();
                 }
             }
+        }
+    });
+
+    // Windows 端主动监听本机剪贴板变化（在「自动双向 AUTO_SESSION」模式下自动加密推送到手机，带哈希防回环）
+    let shared_clip = Arc::clone(&shared);
+    let tcp_clip = Arc::clone(&tcp_state);
+    let ble_clip = Arc::clone(&ble_server);
+    rt.spawn(async move {
+        let mut last_seq = clipboard_win::clipboard_sequence_number();
+        let mut ticker = tokio::time::interval(Duration::from_millis(600));
+        loop {
+            ticker.tick().await;
+            let cur_seq = clipboard_win::clipboard_sequence_number();
+            if cur_seq == last_seq {
+                continue;
+            }
+            last_seq = cur_seq;
+
+            let (should_auto_push, dev_name, last_hash) = {
+                let g = shared_clip.lock().unwrap();
+                (
+                    g.active_transport != "NONE" && g.features.clipboard_mode == "AUTO_SESSION",
+                    g.device_name.clone(),
+                    g.last_synced_clipboard_hash.clone(),
+                )
+            };
+            if !should_auto_push {
+                continue;
+            }
+            // 若剪贴板里是复制的文件（CF_HDROP），不自动刷文本推送
+            if !clipboard_win::read_clipboard_files().is_empty() {
+                continue;
+            }
+            let Some(text) = clipboard_win::read_clipboard_text() else {
+                continue;
+            };
+            let hash = sha256_hex(text.as_bytes());
+            if last_hash.as_deref() == Some(hash.as_str()) {
+                continue;
+            }
+            {
+                let mut g = shared_clip.lock().unwrap();
+                g.last_synced_clipboard_hash = Some(hash.clone());
+                g.record_clipboard(false, dev_name.clone(), text.clone());
+                g.push_log(format!(
+                    "[剪贴板] 检测到电脑端新复制内容 ({} 字符)，自动加密推送至手机",
+                    text.chars().count()
+                ));
+            }
+            route_control(
+                &tcp_clip,
+                &ble_clip,
+                &shared_clip,
+                ControlMessage::ClipboardData {
+                    origin_device: dev_name,
+                    text,
+                    sha256: hash,
+                    is_sensitive: false,
+                },
+            )
+            .await;
         }
     });
 
@@ -288,6 +353,8 @@ fn spawn_backend_engine(
                     if is_sensitive {
                         g.push_log("[剪贴板] 收到敏感内容标记，已拦截");
                     } else {
+                        let hash = sha256_hex(text.as_bytes());
+                        g.last_synced_clipboard_hash = Some(hash);
                         g.record_clipboard(true, origin_device.clone(), text.clone());
                         g.push_log(format!(
                             "[剪贴板 <- {}] 来自 {} ({} 字符)，已写入电脑剪贴板",
@@ -449,6 +516,24 @@ fn spawn_backend_engine(
                         .await;
                     }
                 }
+                ControlMessage::DiagnosticLogData { lines } => {
+                    match crate::app_state::save_android_peer_logs(&lines) {
+                        Ok(path) => {
+                            shared_in.lock().unwrap().push_log(format!(
+                                "[诊断日志 <- {}] 已保存手机端 {} 行日志 -> {}",
+                                transport,
+                                lines.len(),
+                                path.display()
+                            ));
+                        }
+                        Err(e) => {
+                            shared_in.lock().unwrap().push_log(format!(
+                                "[诊断日志 <- {}] 保存手机日志失败: {}",
+                                transport, e
+                            ));
+                        }
+                    }
+                }
                 other => {
                     shared_in
                         .lock()
@@ -559,13 +644,14 @@ fn spawn_backend_engine(
                     .await;
                 }
                 UiCommand::PushClipboard(text) => {
+                    let hash = sha256_hex(text.as_bytes());
                     let dev = {
                         let mut g = shared_cmd.lock().unwrap();
                         let d = g.device_name.clone();
+                        g.last_synced_clipboard_hash = Some(hash.clone());
                         g.record_clipboard(false, d.clone(), text.clone());
                         d
                     };
-                    let hash = sha256_hex(text.as_bytes());
                     route_control(
                         &tcp_cmd,
                         &ble_cmd,
@@ -595,6 +681,16 @@ fn spawn_backend_engine(
                             .lock()
                             .unwrap()
                             .push_log(format!("[文件] 发送失败: {}", e));
+                    }
+                }
+                UiCommand::SendFileBytes { file_name, bytes } => {
+                    if let Err(e) =
+                        send_tcp_file_bytes(&tcp_cmd, &shared_cmd, file_name, bytes).await
+                    {
+                        shared_cmd
+                            .lock()
+                            .unwrap()
+                            .push_log(format!("[文件] 粘贴发送失败: {}", e));
                     }
                 }
                 UiCommand::ReplyNotification {
@@ -668,6 +764,15 @@ fn spawn_backend_engine(
                         .unwrap()
                         .push_log("[Wi-Fi Direct] 临时热点已关闭");
                 }
+                UiCommand::PullPhoneLogs => {
+                    route_control(
+                        &tcp_cmd,
+                        &ble_cmd,
+                        &shared_cmd,
+                        ControlMessage::DiagnosticLogPull,
+                    )
+                    .await;
+                }
                 UiCommand::Shutdown => {
                     if let Ok(mut b) = ble_cmd.lock() {
                         if let Some(ble) = b.as_mut() {
@@ -698,6 +803,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let self_test = args.iter().any(|a| a == "--self-test");
     let test_toast = args.iter().any(|a| a == "--test-toast");
+    let open_notifications_arg = args.iter().any(|a| {
+        a == "--open"
+            || a.contains("page=notifications")
+            || a.starts_with("meow://")
+    });
 
     // 正式版为纯 GUI 子系统（双击无黑框）；若以命令行 --self-test / --test-toast 启动则自动附加回父终端
     if self_test || test_toast {
@@ -733,8 +843,18 @@ fn main() -> Result<()> {
         match std::net::UdpSocket::bind("127.0.0.1:45891") {
             Ok(sock) => Some(sock),
             Err(_) => {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                        windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                    );
+                }
                 if let Ok(client) = std::net::UdpSocket::bind("127.0.0.1:0") {
-                    let _ = client.send_to(b"SHOW", "127.0.0.1:45891");
+                    let payload: &[u8] = if open_notifications_arg {
+                        b"SHOW_NOTIF"
+                    } else {
+                        b"SHOW"
+                    };
+                    let _ = client.send_to(payload, "127.0.0.1:45891");
                 }
                 return Ok(());
             }
@@ -750,7 +870,11 @@ fn main() -> Result<()> {
     let caps = LocalCapabilities::probe();
     let dev_name = host_device_name();
     let cfg = AppConfig::load();
-    let shared: SharedState = Arc::new(Mutex::new(AppSharedState::new(dev_name, caps, cfg)));
+    let mut initial_state = AppSharedState::new(dev_name, caps, cfg);
+    if open_notifications_arg {
+        initial_state.open_notifications_requested = true;
+    }
+    let shared: SharedState = Arc::new(Mutex::new(initial_state));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -779,13 +903,22 @@ fn main() -> Result<()> {
     )
     .ok();
 
-    // 监听第二次双击发来的 SHOW 唤醒指令，用 Win32 原生 ShowWindow 把藏在托盘的主窗口拉到前台
+    // 监听第二次双击或点击系统通知卡片发来的 SHOW / SHOW_NOTIF 唤醒指令，把主窗口拉到前台
     if let Some(sock) = single_instance_sock {
         let ctx_ref = Arc::clone(&egui_ctx_slot);
+        let shared_ref = Arc::clone(&shared);
         std::thread::spawn(move || {
             let mut buf = [0u8; 32];
             while let Ok((n, _)) = sock.recv_from(&mut buf) {
-                if &buf[..n] == b"SHOW" {
+                let msg = &buf[..n];
+                if msg == b"SHOW_NOTIF" {
+                    {
+                        let mut g = shared_ref.lock().unwrap();
+                        g.open_notifications_requested = true;
+                        g.push_log("[Toast] 点击系统通知卡片，已唤起主窗口并跳转至手机通知");
+                    }
+                    tray::bring_main_window_to_front(&ctx_ref);
+                } else if msg == b"SHOW" {
                     tray::bring_main_window_to_front(&ctx_ref);
                 }
             }

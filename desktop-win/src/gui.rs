@@ -145,6 +145,10 @@ pub struct MeowApp {
     last_active_transport: String,
     brand_logo_tex: Option<egui::TextureHandle>,
     desktop_shortcut_exists: bool,
+    file_dialog_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    suppress_next_focus_wake: bool,
+    file_dialog_closed_at: Option<std::time::Instant>,
+    was_ctrl_v_down: bool,
 }
 
 impl MeowApp {
@@ -210,11 +214,96 @@ impl MeowApp {
             last_active_transport: "NONE".to_string(),
             brand_logo_tex,
             desktop_shortcut_exists,
+            file_dialog_rx: None,
+            suppress_next_focus_wake: false,
+            file_dialog_closed_at: None,
+            was_ctrl_v_down: false,
         }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_msg = Some((msg.into(), std::time::Instant::now()));
+    }
+
+    /// 主动推送电脑剪贴板内容到手机（支持文本、图片/截图与复制的文件/音视频）
+    fn push_pc_clipboard_now(&mut self) {
+        use crate::clipboard_win::ClipboardPayload;
+        match crate::clipboard_win::read_clipboard_for_push() {
+            ClipboardPayload::Files(paths) => {
+                let count = paths.len();
+                for path in paths {
+                    let _ = self.cmd_tx.send(UiCommand::SendFile(path));
+                }
+                self.active_page = NavPage::Messages;
+                self.show_toast(format!("已从剪贴板加密发送 {} 个文件", count));
+            }
+            ClipboardPayload::ImagePng { file_name, bytes } => {
+                let name = file_name.clone();
+                let _ = self.cmd_tx.send(UiCommand::SendFileBytes { file_name, bytes });
+                self.active_page = NavPage::Messages;
+                self.show_toast(format!("已从剪贴板加密发送图片: {}", name));
+            }
+            ClipboardPayload::Text(txt) => {
+                let _ = self.cmd_tx.send(UiCommand::PushClipboard(txt));
+                self.show_toast("已主动发送电脑剪贴板到手机");
+            }
+            ClipboardPayload::Empty => {
+                self.show_toast("电脑剪贴板为空");
+            }
+        }
+    }
+
+    /// 在「消息与文件」和「手机通知」页响应 Ctrl+V 粘贴文件、图片/截图或多媒体
+    fn handle_ctrl_v_media_paste(&mut self, ctx: &egui::Context, is_focused: bool) {
+        if !is_focused
+            || !matches!(
+                self.active_page,
+                NavPage::Messages | NavPage::Notifications
+            )
+        {
+            self.was_ctrl_v_down = false;
+            return;
+        }
+        let ctrl_v_now = crate::clipboard_win::is_ctrl_v_down();
+        let ctrl_v_edge = ctrl_v_now && !self.was_ctrl_v_down;
+        self.was_ctrl_v_down = ctrl_v_now;
+
+        if !ctrl_v_edge {
+            return;
+        }
+
+        let files = crate::clipboard_win::read_clipboard_files();
+        if !files.is_empty() {
+            let count = files.len();
+            let first_name = files[0]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("文件")
+                .to_string();
+            for path in files {
+                let _ = self.cmd_tx.send(UiCommand::SendFile(path));
+            }
+            if count == 1 {
+                self.show_toast(format!("已粘贴并加密发送: {}", first_name));
+            } else {
+                self.show_toast(format!("已粘贴并加密发送 {} 个文件", count));
+            }
+            return;
+        }
+
+        // 若没有纯文本内容（例如截图、浏览器复制图片），把剪贴板图片直接编码 PNG 加密发往手机
+        let has_text_paste = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(_)))
+        });
+        if !has_text_paste && crate::clipboard_win::read_clipboard_text().is_none() {
+            if let Some((file_name, bytes)) = crate::clipboard_win::read_clipboard_image_png() {
+                let name = file_name.clone();
+                let _ = self.cmd_tx.send(UiCommand::SendFileBytes { file_name, bytes });
+                self.show_toast(format!("已粘贴并加密发送图片: {}", name));
+            }
+        }
     }
 }
 
@@ -393,28 +482,75 @@ impl eframe::App for MeowApp {
             }
         }
 
+        // 轮询后台文件选择对话框结果（绝不阻塞主 GUI / winit 事件循环）
+        if let Some(rx) = &self.file_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.file_dialog_rx = None;
+                    self.file_dialog_closed_at = Some(std::time::Instant::now());
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("文件")
+                        .to_string();
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .push_log(format!("[GUI] 已选择待发送文件: {}", path.display()));
+                    let _ = self.cmd_tx.send(UiCommand::SendFile(path));
+                    self.show_toast(format!("正在加密发送: {}", fname));
+                }
+                Ok(None) => {
+                    self.file_dialog_rx = None;
+                    self.file_dialog_closed_at = Some(std::time::Instant::now());
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .push_log("[GUI] 文件选择对话框已取消返回");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.file_dialog_rx = None;
+                    self.file_dialog_closed_at = Some(std::time::Instant::now());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         // 窗口从其他软件/托盘恢复前台焦点时：
         // 1) 高亮当前未读通知并自动设为已读（停留在前台时新来的通知不会触发此分支，保持高亮且未读）
         // 2) 若当前处于断开/暂停态，延迟 1 秒自动开启连接
+        // 注意：打开/关闭本应用自己的文件选择对话框导致的失焦/复焦不触发此分支
         let is_focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
         if is_focused && !self.was_focused {
-            let (disconnected, wake_active, pending_off) = {
-                let mut g = self.shared.lock().unwrap();
-                let _ = g.mark_unread_read_and_highlight();
-                (
-                    g.active_transport == "NONE",
-                    g.wake_beacon_active,
-                    g.pending_deep_off,
-                )
-            };
-            let recently_paused = self
-                .last_manual_pause_at
-                .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
-                .unwrap_or(false);
-            if disconnected && !wake_active && !pending_off && !recently_paused {
-                self.auto_wake_at =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
-                self.show_toast("窗口已恢复，1 秒后自动连接手机...");
+            let from_internal_dialog = self.file_dialog_rx.is_some()
+                || self.suppress_next_focus_wake
+                || self
+                    .file_dialog_closed_at
+                    .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
+                    .unwrap_or(false);
+            if from_internal_dialog {
+                if self.file_dialog_rx.is_none() {
+                    self.suppress_next_focus_wake = false;
+                }
+            } else {
+                let (disconnected, wake_active, pending_off) = {
+                    let mut g = self.shared.lock().unwrap();
+                    let _ = g.mark_unread_read_and_highlight();
+                    (
+                        g.active_transport == "NONE",
+                        g.wake_beacon_active,
+                        g.pending_deep_off,
+                    )
+                };
+                let recently_paused = self
+                    .last_manual_pause_at
+                    .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
+                    .unwrap_or(false);
+                if disconnected && !wake_active && !pending_off && !recently_paused {
+                    self.auto_wake_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                    self.show_toast("窗口已恢复，1 秒后自动连接手机...");
+                }
             }
         }
         self.was_focused = is_focused;
@@ -502,8 +638,6 @@ impl eframe::App for MeowApp {
             self.last_native_dpi = current_native;
             self.last_applied_scale = manual_scale;
             resize_window_for_scale(ctx, manual_scale);
-        } else {
-            apply_dpi_scale(ctx, manual_scale);
         }
 
         let p = if dark_mode {
@@ -528,6 +662,27 @@ impl eframe::App for MeowApp {
                 }
             }
         }
+
+        // 响应系统通知点击：直接切到「手机通知」页
+        let open_notif_page = {
+            let mut g = self.shared.lock().unwrap();
+            if g.open_notifications_requested {
+                g.open_notifications_requested = false;
+                true
+            } else {
+                false
+            }
+        };
+        if open_notif_page {
+            self.active_page = NavPage::Notifications;
+            self.shared
+                .lock()
+                .unwrap()
+                .mark_unread_read_and_highlight();
+        }
+
+        // 消息与文件页 / 手机通知页支持 Ctrl+V 直接粘贴发送文件 / 截图 / 音视频
+        self.handle_ctrl_v_media_paste(ctx, is_focused);
 
         // 顶部状态栏
         egui::TopBottomPanel::top("header_bar")
@@ -995,18 +1150,10 @@ impl MeowApp {
                 let w2 = cols[1].available_width();
                 if cols[1]
                     .add_sized([w2, 29.0], egui::Button::new("推送电脑"))
+                    .on_hover_text("主动推送电脑剪贴板内容到手机（支持文本、截图图片与文件）")
                     .clicked()
                 {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Ok(txt) = cb.get_text() {
-                            if !txt.is_empty() {
-                                let _ = self.cmd_tx.send(UiCommand::PushClipboard(txt));
-                                self.show_toast("已同步到手机剪贴板");
-                            } else {
-                                self.show_toast("电脑剪贴板为空");
-                            }
-                        }
-                    }
+                    self.push_pc_clipboard_now();
                 }
             });
 
@@ -1644,7 +1791,7 @@ impl MeowApp {
                             .show(ui, |ui| {
                                 let resp = ui.add(
                                     egui::TextEdit::multiline(&mut self.chat_input)
-                                        .hint_text("输入消息发往手机…（Enter 发送，Shift+Enter 换行，或直接拖入文件）")
+                                        .hint_text("输入消息发往手机…（Enter 发送，Shift+Enter 换行，支持拖入或 Ctrl+V 粘贴文件/截图/音视频）")
                                         .frame(false)
                                         .desired_rows(3)
                                         .desired_width(ui.available_width()),
@@ -1661,23 +1808,41 @@ impl MeowApp {
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
+                            let dialog_busy = self.file_dialog_rx.is_some();
+                            let file_btn_label = if dialog_busy {
+                                "选择文件中…"
+                            } else {
+                                "+ 发送文件"
+                            };
                             let file_btn = egui::Button::new(
-                                egui::RichText::new("+ 发送文件")
+                                egui::RichText::new(file_btn_label)
                                     .size(12.0)
                                     .color(p.text_primary),
                             )
                             .fill(p.bg_card_subtle)
                             .rounding(egui::Rounding::same(8.0));
-                            if ui.add_sized([92.0, 30.0], file_btn).clicked() {
-                                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                    let fname = path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("文件")
-                                        .to_string();
-                                    let _ = self.cmd_tx.send(UiCommand::SendFile(path));
-                                    self.show_toast(format!("正在加密发送: {}", fname));
-                                }
+                            if ui
+                                .add_enabled_ui(!dialog_busy, |ui| {
+                                    ui.add_sized([96.0, 30.0], file_btn)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.file_dialog_rx = Some(rx);
+                                self.suppress_next_focus_wake = true;
+                                self.shared
+                                    .lock()
+                                    .unwrap()
+                                    .push_log("[GUI] 打开系统文件选择对话框（独立后台线程）");
+                                let ctx_clone = ui.ctx().clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("meow-file-dialog".to_string())
+                                    .spawn(move || {
+                                        let picked = rfd::FileDialog::new().pick_file();
+                                        let _ = tx.send(picked);
+                                        ctx_clone.request_repaint();
+                                    });
                             }
 
                             let clip_btn = egui::Button::new(
@@ -1687,21 +1852,16 @@ impl MeowApp {
                             )
                             .fill(p.bg_card_subtle)
                             .rounding(egui::Rounding::same(8.0));
-                            if ui.add_sized([92.0, 30.0], clip_btn).clicked() {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    if let Ok(txt) = cb.get_text() {
-                                        if !txt.is_empty() {
-                                            let _ = self.cmd_tx.send(UiCommand::PushClipboard(txt));
-                                            self.show_toast("已发送电脑剪贴板到手机");
-                                        } else {
-                                            self.show_toast("电脑剪贴板为空");
-                                        }
-                                    }
-                                }
+                            if ui
+                                .add_sized([92.0, 30.0], clip_btn)
+                                .on_hover_text("一键将电脑剪贴板中的文本、截图或文件发送到手机")
+                                .clicked()
+                            {
+                                self.push_pc_clipboard_now();
                             }
 
                             ui.label(
-                                egui::RichText::new("支持拖拽图片/文档至窗口")
+                                egui::RichText::new("支持拖拽或 Ctrl+V 粘贴文件/截图/音视频")
                                     .size(11.0)
                                     .color(p.text_muted),
                             );
@@ -2591,6 +2751,14 @@ impl MeowApp {
                                 self.show_toast("日志已复制");
                             }
                         }
+                        if ui.button("打开日志目录").clicked() {
+                            let dir = crate::app_state::log_dir();
+                            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                        }
+                        if ui.button("拉取手机日志").clicked() {
+                            let _ = self.cmd_tx.send(UiCommand::PullPhoneLogs);
+                            self.show_toast("正在从手机拉取诊断日志...");
+                        }
                         if ui.button("清空").clicked() {
                             self.shared.lock().unwrap().logs.clear();
                         }
@@ -2598,7 +2766,16 @@ impl MeowApp {
                 });
 
                 if self.show_advanced_logs {
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "本地日志文件: {}",
+                            crate::app_state::desktop_log_path().display()
+                        ))
+                        .size(11.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(6.0);
                     egui::Frame::none()
                         .fill(p.bg_card_subtle)
                         .rounding(egui::Rounding::same(8.0))

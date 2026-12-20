@@ -614,7 +614,7 @@
                             android:layout_marginTop="6dp"
                             android:alpha="0.75"
                             android:lineSpacingExtra="3dp"
-                            android:text="• 零服务器纯本地通信，所有通知、消息、剪贴板与文件均经 P-256 ECDH + AES-256-GCM 端到端加密。\n• 同局域网优先直连；使用移动数据或跨网段时自动通过低功耗蓝牙协商无线直连（Wi-Fi Direct）。\n• 接收文件保存于 Android/data/dev.xxxifan.meow/files/Download/Meow。"
+                            android:text="• 零服务器纯本地通信，所有通知、消息、剪贴板与文件均经 P-256 ECDH + AES-256-GCM 端到端加密。\n• 同局域网优先直连；使用移动数据或跨网段时自动通过低功耗蓝牙协商无线直连（Wi-Fi Direct）。\n• 接收的图片/视频/音频自动保存到相册或音乐 Meow 目录，其余文件自动保存到公开目录 Download/Meow。"
                             android:textSize="12.5sp" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
@@ -662,6 +662,46 @@
                             android:id="@+id/switchIgnoreSystemNotifs"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardCornerRadius="16dp"
+                    app:cardElevation="0dp"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="下拉快捷开关磁贴（Quick Settings）"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:alpha="0.72"
+                            android:text="添加到系统下拉控制面板后，无需打开 App 页面即可一键拉起服务连接电脑或快速断开"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnAddQuickTile"
+                            style="@style/Widget.Material3.Button.TonalButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="44dp"
+                            android:layout_marginTop="12dp"
+                            android:text="添加到下拉快捷面板"
+                            app:cornerRadius="12dp" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 

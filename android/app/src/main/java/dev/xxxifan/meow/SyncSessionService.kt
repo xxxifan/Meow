@@ -4,7 +4,9 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.pm.ServiceInfo
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -18,8 +20,12 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -33,6 +39,7 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Base64
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -123,6 +130,7 @@ class SyncSessionService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tcpConnected = AtomicBoolean(false)
     private val isTearingDown = AtomicBoolean(false)
+    private val isServiceAlive = AtomicBoolean(false)
     private val bleOutSeq = AtomicInteger(1)
     private val bleSarRx = ConcurrentHashMap<Int, SarBuffer>()
     private val incomingFiles = ConcurrentHashMap<String, IncomingFile>()
@@ -146,17 +154,40 @@ class SyncSessionService : Service() {
     @Volatile private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var clipLeaseExpireRunnable: Runnable? = null
     private var heartbeatRunnable: Runnable? = null
+    private var lastRenderedNotifState: String? = null
+
+    private val stateSyncListener: () -> Unit = {
+        mainHandler.post {
+            syncNotificationAndTile()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        PocState.initLogging(applicationContext)
+        // 无界面冷启动（如磁贴或 BLE 唤醒）时同样加载用户持久化偏好
+        val prefs = getSharedPreferences("meow_prefs", Context.MODE_PRIVATE)
+        PocState.ignoreSystemNotifications = prefs.getBoolean("ignore_sys_notifs", false)
+        isServiceAlive.set(true)
         activeInstance = this
         ensureChannels()
+        PocState.addListener(stateSyncListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent?.action == null) {
+            if (!PocState.lifecycleState.startsWith("ACTIVE") &&
+                PocState.lifecycleState != "WAKING" &&
+                PocState.lifecycleState != "RECONNECTING"
+            ) {
+                cancelSessionNotification()
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP_TO_STANDBY -> {
                 teardownToState("HARDWARE_STANDBY", "android_manual_sleep")
                 return START_NOT_STICKY
@@ -167,7 +198,7 @@ class SyncSessionService : Service() {
             }
             ACTION_PUSH_CLIPBOARD -> {
                 pushCurrentClipboard()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_UPDATE_CLIPBOARD_MODE -> {
                 val mode = intent.getStringExtra(EXTRA_CLIPBOARD_MODE) ?: "ON_DEMAND"
@@ -186,7 +217,7 @@ class SyncSessionService : Service() {
                     })
                 })
                 PocState.log("[剪贴板] 本机切换策略 -> $mode，已同步回电脑端")
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_UPDATE_IGNORE_SYSTEM_NOTIFS -> {
                 val ignoreSys = intent.getBooleanExtra(EXTRA_IGNORE_SYSTEM_NOTIFS, false)
@@ -203,7 +234,7 @@ class SyncSessionService : Service() {
                     })
                 })
                 PocState.log("[通知] 本机切换不同步系统通知=$ignoreSys，已同步回电脑端")
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_SEND_CHAT -> {
                 val txt = intent.getStringExtra(EXTRA_CHAT_TEXT)
@@ -215,39 +246,44 @@ class SyncSessionService : Service() {
                         put("text", txt)
                     })
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_SEND_FILE_URI -> {
                 val uriStr = intent.getStringExtra(EXTRA_FILE_URI)
                 if (!uriStr.isNullOrBlank()) {
                     sendFileFromUri(android.net.Uri.parse(uriStr))
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_CONNECT_LAN_MANUAL -> {
                 isTearingDown.set(false)
                 cancelPendingTimers()
                 stopActiveGattScan()
                 PocState.updateState("WAKING", "NONE", false)
-                safeStartForeground("正在建立 E2EE 局域网直连...")
-                val ip = intent.getStringExtra(EXTRA_LAN_IP) ?: return START_NOT_STICKY
+                safeStartForeground("Meow · 正在连接", "正在建立端到端加密局域网直连...")
+                val ip = intent.getStringExtra(EXTRA_LAN_IP)?.trim().orEmpty()
                 val port = intent.getIntExtra(EXTRA_LAN_PORT, WakeCrypto.DEFAULT_LAN_PORT)
-                connectEncryptedTcp(ip, port, "LAN", null, fallbackToBleOnFail = true)
-                return START_STICKY
+                if (ip.isEmpty()) {
+                    discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
+                } else {
+                    connectEncryptedTcp(ip, port, "LAN", null, fallbackToBleOnFail = true)
+                }
+                return START_NOT_STICKY
             }
             ACTION_CONNECT_BLE_WFD -> {
                 isTearingDown.set(false)
                 cancelPendingTimers()
                 PocState.updateState("WAKING", "NONE", false)
-                safeStartForeground("正在通过 BLE 协商 Wi-Fi Direct...")
+                safeStartForeground("Meow · 正在连接", "正在通过低功耗蓝牙寻找电脑...")
                 discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_START_FROM_WAKE -> {
                 isTearingDown.set(false)
                 cancelPendingTimers()
                 stopActiveGattScan()
-                safeStartForeground("BLE 硬件唤醒成功，正在极速建立加密通道...")
+                PocState.updateState("WAKING", "NONE", false)
+                safeStartForeground("Meow · 正在连接", "蓝牙硬件唤醒成功，正在建立加密连接...")
                 val lanIp = intent.getStringExtra(EXTRA_LAN_IP)
                 val lanPort = intent.getIntExtra(EXTRA_LAN_PORT, WakeCrypto.DEFAULT_LAN_PORT)
                 if (!lanIp.isNullOrBlank()) {
@@ -256,7 +292,7 @@ class SyncSessionService : Service() {
                 } else {
                     discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY
@@ -272,26 +308,101 @@ class SyncSessionService : Service() {
         )
     }
 
-    private fun buildSessionNotification(text: String): Notification {
+    private fun buildOpenAppPendingIntent(): PendingIntent {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getActivity(this, 1001, openIntent, piFlags)
+    }
+
+    private fun buildSessionNotification(title: String, text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_SESSION)
             .setSmallIcon(R.drawable.ic_stat_meow)
-            .setContentTitle("Meow E2EE 互联")
+            .setContentTitle(title)
             .setContentText(text)
+            .setContentIntent(buildOpenAppPendingIntent())
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
             .build()
     }
 
-    private fun safeStartForeground(text: String) {
+    private fun computeNotificationTitleAndText(): Pair<String, String>? {
+        val peer = PocState.peerDeviceName ?: "电脑"
+        val ep = PocState.lastLanEndpoint?.substringBefore(":")
+        return when (PocState.lifecycleState) {
+            "ACTIVE_LAN" -> {
+                val suffix = if (!ep.isNullOrBlank()) " ($ep)" else ""
+                "Meow · 已连接（局域网）" to "已与 $peer 建立端到端加密连接$suffix"
+            }
+            "ACTIVE_WIFI_DIRECT" ->
+                "Meow · 已连接（无线直连）" to "已与 $peer 建立 Wi-Fi Direct 加密连接"
+            "ACTIVE_BLE" ->
+                "Meow · 已连接（低功耗蓝牙）" to "已与 $peer 建立蓝牙加密控制通道"
+            "WAKING" ->
+                "Meow · 正在连接" to "正在寻找并建立端到端加密连接..."
+            "RECONNECTING" ->
+                "Meow · 连接已断开" to "连接已中断，正在尝试重新连接..."
+            else -> null
+        }
+    }
+
+    private fun cancelSessionNotification() {
+        lastRenderedNotifState = null
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIF_ID_FOREGROUND)
+    }
+
+    private fun syncNotificationAndTile() {
+        SyncTileService.requestTileUpdate(applicationContext)
+        if (!isServiceAlive.get() || isTearingDown.get()) {
+            cancelSessionNotification()
+            return
+        }
+        val pair = computeNotificationTitleAndText()
+        if (pair == null) {
+            cancelSessionNotification()
+            return
+        }
+        val stateKey = "${PocState.lifecycleState}|${pair.first}|${pair.second}"
+        if (stateKey == lastRenderedNotifState) return
+        lastRenderedNotifState = stateKey
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID_FOREGROUND, buildSessionNotification(pair.first, pair.second))
+    }
+
+    private fun safeStartForeground(title: String, text: String) {
+        if (!isServiceAlive.get() || isTearingDown.get()) return
+        val notif = buildSessionNotification(title, text)
+        lastRenderedNotifState = "${PocState.lifecycleState}|$title|$text"
         try {
-            startForeground(NOTIF_ID_FOREGROUND, buildSessionNotification(text))
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIF_ID_FOREGROUND, notif, fgsType)
         } catch (e: Exception) {
             PocState.log("[系统] 后台提升前台通知受限(${e.javaClass.simpleName})，继续以 WakeLock 保活建连")
         }
     }
 
     private fun updateForegroundText(text: String) {
+        if (!isServiceAlive.get() || isTearingDown.get()) {
+            cancelSessionNotification()
+            return
+        }
+        val pair = computeNotificationTitleAndText() ?: run {
+            cancelSessionNotification()
+            return
+        }
+        val stateKey = "${PocState.lifecycleState}|${pair.first}|$text"
+        lastRenderedNotifState = stateKey
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID_FOREGROUND, buildSessionNotification(text))
+        nm.notify(NOTIF_ID_FOREGROUND, buildSessionNotification(pair.first, text))
     }
 
     // ==================== 1. 加密 TCP 通道（LAN & Wi-Fi Direct 共用） ====================
@@ -364,6 +475,14 @@ class SyncSessionService : Service() {
                 tcpConnected.set(true)
                 everEstablished = true
                 PocState.lastLanEndpoint = "$hostIp:$port"
+                if (transportLabel == "LAN") {
+                    runCatching {
+                        getSharedPreferences("meow_prefs", Context.MODE_PRIVATE)
+                            .edit()
+                            .putString("pc_ip", hostIp)
+                            .apply()
+                    }
+                }
 
                 val activeState = if (transportLabel == "WIFI_DIRECT") "ACTIVE_WIFI_DIRECT" else "ACTIVE_LAN"
                 PocState.updateState(activeState, transportLabel, true)
@@ -408,7 +527,7 @@ class SyncSessionService : Service() {
                     PocState.log("[$transportLabel] 主动退潮关闭连接，跳过重连")
                     return@execute
                 }
-                PocState.log("[$transportLabel] 连接中断/未连通 (${e.message})")
+                PocState.log("[$transportLabel] 连接中断/未连通 (${e.javaClass.simpleName}: ${e.message})")
                 val stillRunning = PocState.lifecycleState != "HARDWARE_STANDBY" &&
                     PocState.lifecycleState != "DEEP_OFF"
                 if (stillRunning) {
@@ -901,6 +1020,9 @@ class SyncSessionService : Service() {
 
             override fun onLost(network: Network) {
                 PocState.log("[Wi-Fi Direct] 热点链路已释放")
+                if (tcpTransportName == "WIFI_DIRECT") {
+                    runCatching { tcpSocket?.close() }
+                }
             }
         }
         wifiDirectNetworkCb = cb
@@ -1019,16 +1141,29 @@ class SyncSessionService : Service() {
                 }
                 "FileOffer" -> {
                     val tid = obj.getString("transfer_id")
-                    val fname = File(obj.getString("file_name")).name
+                    val fname = File(obj.getString("file_name")).name.ifBlank { "file_${System.currentTimeMillis()}.bin" }
                     val size = obj.getLong("total_size")
                     val hash = obj.getString("sha256")
-                    val dir = File(
-                        getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir,
-                        "Meow"
-                    ).apply { mkdirs() }
-                    val target = File(dir, fname)
-                    incomingFiles[tid] = IncomingFile(fname, size, 0L, hash, target, FileOutputStream(target))
+                    val tempDir = File(cacheDir, "incoming").apply { mkdirs() }
+                    val safeTid = tid.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    val tempTarget = File(tempDir, "${safeTid}_$fname")
+                    val inc = IncomingFile(fname, size, 0L, hash, tempTarget, FileOutputStream(tempTarget))
+                    if (size <= 0L) {
+                        finalizeIncomingFile(tid, inc)
+                    } else {
+                        incomingFiles[tid] = inc
+                    }
                     PocState.log("[$transport] 🔒 开始加密接收文件: $fname ($size bytes)")
+                }
+                "DiagnosticLogPull" -> {
+                    val lines = PocState.getRecentLogLines(200)
+                    val arr = org.json.JSONArray()
+                    lines.forEach { arr.put(it) }
+                    enqueueOutboundControl(JSONObject().apply {
+                        put("type", "DiagnosticLogData")
+                        put("lines", arr)
+                    })
+                    PocState.log("[$transport] 已向电脑端回传最近 ${lines.size} 行诊断日志")
                 }
                 else -> PocState.log("[$transport] RX $type")
             }
@@ -1048,25 +1183,170 @@ class SyncSessionService : Service() {
         inc.received += dataLen
         if (inc.received >= inc.expectedSize) {
             incomingFiles.remove(tid)
-            runCatching { inc.out.close() }
-            val actualHash = WakeCrypto.sha256Hex(inc.file.readBytes())
-            val ok = actualHash.equals(inc.expectedSha256, ignoreCase = true)
-            PocState.log("[文件] 接收完成: ${inc.fileName} -> ${inc.file.absolutePath} (SHA-256=$ok)")
-            PocState.addChat(
-                fromPhone = false,
-                sender = PocState.peerDeviceName ?: "电脑",
-                text = "${inc.fileName} (${inc.expectedSize / 1024} KB) · 已加密保存",
-                isFile = true
-            )
-            showIncomingMessageNotification("Meow 文件接收", "${inc.fileName} (${if (ok) "校验通过" else "校验失败"})")
-            enqueueOutboundControl(JSONObject().apply {
-                put("type", "FileComplete")
-                put("transfer_id", tid)
-                put("file_name", inc.fileName)
-                put("ok", ok)
-                put("saved_path", inc.file.absolutePath)
-            })
+            finalizeIncomingFile(tid, inc)
         }
+    }
+
+    private fun computeFileSha256Hex(file: File): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        file.inputStream().use { inp ->
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun guessMimeAndCategory(fileName: String): Pair<String, String> {
+        val ext = fileName.substringAfterLast('.', "").lowercase(java.util.Locale.US)
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "avif" -> "image/avif"
+            "bmp" -> "image/bmp"
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
+            "webm" -> "video/webm"
+            "avi" -> "video/x-msvideo"
+            "3gp" -> "video/3gpp"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "flac" -> "audio/flac"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg", "opus" -> "audio/ogg"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            "apk" -> "application/vnd.android.package-archive"
+            else -> "application/octet-stream"
+        }
+        val category = when {
+            mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif", "dng") -> "IMAGE"
+            mime.startsWith("video/") || ext in setOf("mp4", "mkv", "mov", "webm", "avi", "3gp", "m4v", "ts", "flv", "wmv") -> "VIDEO"
+            mime.startsWith("audio/") || ext in setOf("mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "amr", "wma") -> "AUDIO"
+            else -> "DOWNLOAD"
+        }
+        return mime to category
+    }
+
+    /**
+     * 自动将接收完成的文件/图片/音视频写入 Android 系统公开目录（MediaStore）：
+     * - 图片 -> Pictures/Meow（相册立即可见）
+     * - 视频 -> Movies/Meow（相册/视频立即可见）
+     * - 音频 -> Music/Meow（音乐立即可见）
+     * - 其他文件 -> Download/Meow（文件管理下载目录立即可见）
+     */
+    private fun publishReceivedFileToPublicStorage(tempFile: File, displayName: String): String {
+        val (mime, category) = guessMimeAndCategory(displayName)
+        val (relDir, collectionUri) = when (category) {
+            "IMAGE" -> "${Environment.DIRECTORY_PICTURES}/Meow" to MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            "VIDEO" -> "${Environment.DIRECTORY_MOVIES}/Meow" to MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            "AUDIO" -> "${Environment.DIRECTORY_MUSIC}/Meow" to MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            else -> "${Environment.DIRECTORY_DOWNLOADS}/Meow" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Files.getContentUri("external")
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val saved = runCatching {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(collectionUri, values)
+                    ?: throw IllegalStateException("MediaStore.insert 返回 null")
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        tempFile.inputStream().use { inp -> inp.copyTo(out, 64 * 1024) }
+                    } ?: throw IllegalStateException("无法打开 MediaStore 输出流")
+                    val done = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    contentResolver.update(uri, done, null, null)
+                } catch (e: Exception) {
+                    runCatching { contentResolver.delete(uri, null, null) }
+                    throw e
+                }
+                runCatching { tempFile.delete() }
+                "$relDir/$displayName"
+            }
+            if (saved.isSuccess) {
+                return saved.getOrThrow()
+            }
+            PocState.log("[文件] 写入公开目录失败(${saved.exceptionOrNull()?.message})，回退到应用下载目录")
+        } else {
+            val pubResult = runCatching {
+                val base = when (category) {
+                    "IMAGE" -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                    "VIDEO" -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                    "AUDIO" -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+                    else -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                }
+                val dir = File(base, "Meow").apply { mkdirs() }
+                val dest = File(dir, displayName)
+                tempFile.copyTo(dest, overwrite = true)
+                runCatching { tempFile.delete() }
+                MediaScannerConnection.scanFile(this, arrayOf(dest.absolutePath), arrayOf(mime), null)
+                dest.absolutePath
+            }
+            if (pubResult.isSuccess) {
+                return pubResult.getOrThrow()
+            }
+        }
+
+        val fallbackDir = File(
+            getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir,
+            "Meow"
+        ).apply { mkdirs() }
+        val fallbackDest = File(fallbackDir, displayName)
+        runCatching {
+            tempFile.copyTo(fallbackDest, overwrite = true)
+            tempFile.delete()
+        }
+        return fallbackDest.absolutePath
+    }
+
+    private fun finalizeIncomingFile(tid: String, inc: IncomingFile) {
+        runCatching { inc.out.close() }
+        val actualHash = runCatching { computeFileSha256Hex(inc.file) }.getOrDefault("")
+        val ok = actualHash.equals(inc.expectedSha256, ignoreCase = true)
+        val savedDisplayPath = publishReceivedFileToPublicStorage(inc.file, inc.fileName)
+        val sizeKb = (inc.expectedSize / 1024.0)
+        val sizeText = if (sizeKb >= 1024.0) {
+            String.format(java.util.Locale.US, "%.1f MB", sizeKb / 1024.0)
+        } else {
+            String.format(java.util.Locale.US, "%.1f KB", sizeKb.coerceAtLeast(0.1))
+        }
+        PocState.log("[文件] 接收完成并已自动保存到公开目录: ${inc.fileName} -> $savedDisplayPath (SHA-256=$ok)")
+        PocState.addChat(
+            fromPhone = false,
+            sender = PocState.peerDeviceName ?: "电脑",
+            text = "${inc.fileName} ($sizeText) · 已保存至 $savedDisplayPath",
+            isFile = true
+        )
+        showIncomingMessageNotification(
+            "Meow 已保存文件",
+            "${inc.fileName} → $savedDisplayPath"
+        )
+        enqueueOutboundControl(JSONObject().apply {
+            put("type", "FileComplete")
+            put("transfer_id", tid)
+            put("file_name", inc.fileName)
+            put("ok", ok)
+            put("saved_path", savedDisplayPath)
+        })
     }
 
     private fun applyFeatureConfig(feat: JSONObject?) {
@@ -1221,6 +1501,7 @@ class SyncSessionService : Service() {
             .setSmallIcon(R.drawable.ic_stat_meow)
             .setContentTitle(sender)
             .setContentText(text)
+            .setContentIntent(buildOpenAppPendingIntent())
             .setAutoCancel(true)
             .build()
         nm.notify((System.currentTimeMillis() % 100000).toInt(), n)
@@ -1320,6 +1601,8 @@ class SyncSessionService : Service() {
             }
 
             stopForeground(STOP_FOREGROUND_REMOVE)
+            cancelSessionNotification()
+            SyncTileService.requestTileUpdate(applicationContext)
             stopSelf()
         }
 
@@ -1332,9 +1615,13 @@ class SyncSessionService : Service() {
     }
 
     override fun onDestroy() {
+        isServiceAlive.set(false)
+        PocState.removeListener(stateSyncListener)
         activeInstance = null
         stopActiveGattScan()
         releaseWifiDirectNetwork()
+        cancelSessionNotification()
+        SyncTileService.requestTileUpdate(applicationContext)
         ioExecutor.shutdownNow()
         tcpWriteExecutor.shutdownNow()
         super.onDestroy()

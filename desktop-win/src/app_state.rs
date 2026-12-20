@@ -3,9 +3,67 @@ use crate::config::AppConfig;
 use crate::protocol::FeatureConfig;
 use crate::wifi_direct::WifiDirectInfo;
 use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+static LOG_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub fn log_dir() -> PathBuf {
+    let base = std::env::var("MEOW_LOG_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var("APPDATA")
+                .map(|p| PathBuf::from(p).join("Meow").join("logs"))
+                .unwrap_or_else(|_| PathBuf::from("logs"))
+        });
+    let _ = std::fs::create_dir_all(&base);
+    base
+}
+
+pub fn desktop_log_path() -> PathBuf {
+    log_dir().join("desktop-win.log")
+}
+
+pub fn android_peer_log_path() -> PathBuf {
+    log_dir().join("android-peer.log")
+}
+
+fn append_persistent_log(line: &str) {
+    let lock = LOG_FILE_LOCK.get_or_init(|| Mutex::new(()));
+    let Ok(_guard) = lock.lock() else {
+        return;
+    };
+    let path = desktop_log_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= MAX_LOG_FILE_BYTES {
+            let prev = log_dir().join("desktop-win.prev.log");
+            let _ = std::fs::remove_file(&prev);
+            let _ = std::fs::rename(&path, &prev);
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{}", line);
+        let _ = f.flush();
+    }
+}
+
+pub fn save_android_peer_logs(lines: &[String]) -> std::io::Result<PathBuf> {
+    let path = android_peer_log_path();
+    let mut content = String::new();
+    content.push_str(&format!("# Synced from Android at {}\n", now_ymdhms_ms()));
+    for l in lines {
+        content.push_str(l);
+        content.push('\n');
+    }
+    std::fs::write(&path, content)?;
+    Ok(path)
+}
 
 #[derive(Debug, Clone)]
 pub struct NotificationItem {
@@ -53,6 +111,7 @@ pub enum UiCommand {
     PushClipboard(String),
     SendChat(String),
     SendFile(PathBuf),
+    SendFileBytes { file_name: String, bytes: Vec<u8> },
     ReplyNotification { notif_key: String, reply_text: String },
     DismissNotification(String),
     MarkNotificationRead(String),
@@ -60,6 +119,7 @@ pub enum UiCommand {
     StartWifiDirect,
     #[allow(dead_code)]
     StopWifiDirect,
+    PullPhoneLogs,
     Shutdown,
 }
 
@@ -78,12 +138,14 @@ pub struct AppSharedState {
     pub notifications: Vec<NotificationItem>,
     pub chats: Vec<ChatItem>,
     pub last_clipboard_from_phone: String,
+    pub last_synced_clipboard_hash: Option<String>,
     pub clipboard_history: VecDeque<ClipboardHistoryItem>,
     pub logs: VecDeque<String>,
     pub download_dir: PathBuf,
     pub pending_deep_off: bool,
     pub config: AppConfig,
     pub next_seq: u64,
+    pub open_notifications_requested: bool,
 }
 
 impl AppSharedState {
@@ -109,12 +171,14 @@ impl AppSharedState {
             notifications: Vec::new(),
             chats: Vec::new(),
             last_clipboard_from_phone: String::new(),
+            last_synced_clipboard_hash: None,
             clipboard_history: VecDeque::with_capacity(16),
             logs: VecDeque::with_capacity(200),
             download_dir,
             pending_deep_off: false,
             config,
             next_seq: 1,
+            open_notifications_requested: false,
         }
     }
 
@@ -211,7 +275,9 @@ impl AppSharedState {
     pub fn push_log(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         let line = format!("[{}] {}", now_hms(), msg);
+        let full_line = format!("[{}] {}", now_ymdhms_ms(), msg);
         println!("{}", line);
+        append_persistent_log(&full_line);
         if self.logs.len() >= 250 {
             self.logs.pop_front();
         }
@@ -232,4 +298,55 @@ pub fn now_hms() -> String {
     let m = (local % 3600) / 60;
     let s = local % 60;
     format!("{:02}:{:02}:{:02}", h, m, s)
+}
+
+pub fn now_ymdhms_ms() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() + 8 * 3600;
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86400) as i64;
+    let sod = total_secs % 86400;
+    let h = sod / 3600;
+    let m = (sod % 3600) / 60;
+    let s = sod % 60;
+    // Howard Hinnant civil-from-days algorithm (UTC+8)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        yr, mo, d, h, m, s, millis
+    )
+}
+
+pub fn now_ymdhms_compact() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() + 8 * 3600;
+    let days = (total_secs / 86400) as i64;
+    let sod = total_secs % 86400;
+    let h = sod / 3600;
+    let m = (sod % 3600) / 60;
+    let s = sod % 60;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{:04}{:02}{:02}_{:02}{:02}{:02}", yr, mo, d, h, m, s)
 }

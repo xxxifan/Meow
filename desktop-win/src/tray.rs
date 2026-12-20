@@ -63,12 +63,14 @@ fn find_main_window_hwnd() -> Option<isize> {
     }
 }
 
-/// 通过 Win32 原生 ShowWindow/SetForegroundWindow 强制恢复被隐藏到托盘的主窗口，彻底绕过 winit 隐藏休眠问题
+/// 通过 Win32 原生 ShowWindow/AttachThreadInput/SetForegroundWindow 强制恢复被隐藏到托盘或后台的主窗口
 pub fn bring_main_window_to_front(ctx_slot: &Arc<Mutex<Option<egui::Context>>>) {
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::AttachThreadInput;
     use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow,
-        ASFW_ANY, SW_RESTORE, SW_SHOW,
+        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+        IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow, ASFW_ANY, HWND_NOTOPMOST,
+        HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     };
 
     let mut raw = MAIN_HWND.load(Ordering::SeqCst);
@@ -87,8 +89,41 @@ pub fn bring_main_window_to_front(ctx_slot: &Arc<Mutex<Option<egui::Context>>>) 
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
+
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.0.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, None)
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, None);
+            let attached = fg_tid != 0 && target_tid != 0 && fg_tid != target_tid
+                && AttachThreadInput(fg_tid, target_tid, true).as_bool();
+
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+
+            if attached {
+                let _ = AttachThreadInput(fg_tid, target_tid, false);
+            }
         }
     }
 

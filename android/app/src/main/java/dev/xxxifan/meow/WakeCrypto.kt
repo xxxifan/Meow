@@ -273,6 +273,52 @@ object PocState {
     private val logs = CopyOnWriteArrayList<String>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val fileFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    private val logFileLock = Any()
+    @Volatile private var persistentLogFile: java.io.File? = null
+
+    fun initLogging(context: android.content.Context) {
+        if (persistentLogFile != null) return
+        synchronized(logFileLock) {
+            if (persistentLogFile != null) return
+            runCatching {
+                val base = context.applicationContext.getExternalFilesDir(null)
+                    ?: context.applicationContext.filesDir
+                val dir = java.io.File(base, "logs").apply { mkdirs() }
+                persistentLogFile = java.io.File(dir, "meow-android.log")
+            }
+        }
+    }
+
+    private fun appendPersistentLog(line: String) {
+        val file = persistentLogFile ?: return
+        synchronized(logFileLock) {
+            runCatching {
+                if (file.exists() && file.length() >= 2L * 1024L * 1024L) {
+                    val prev = java.io.File(file.parentFile, "meow-android.prev.log")
+                    if (prev.exists()) prev.delete()
+                    file.renameTo(prev)
+                }
+                java.io.FileWriter(file, true).use { fw ->
+                    fw.append(line).append('\n')
+                    fw.flush()
+                }
+            }
+        }
+    }
+
+    fun getRecentLogLines(maxLines: Int = 200): List<String> {
+        val file = persistentLogFile
+        if (file != null && file.exists()) {
+            val fromDisk = runCatching {
+                synchronized(logFileLock) {
+                    file.readLines(Charsets.UTF_8).takeLast(maxLines)
+                }
+            }.getOrNull()
+            if (!fromDisk.isNullOrEmpty()) return fromDisk
+        }
+        return logs.toList().takeLast(maxLines)
+    }
 
     fun getTimelineVersion(): Long = timelineVersion.get()
 
@@ -390,12 +436,15 @@ object PocState {
     }
 
     fun log(msg: String) {
-        val line = "[${fmt.format(Date())}] $msg"
+        val now = Date()
+        val line = "[${fmt.format(now)}] $msg"
+        val fullLine = "[${fileFmt.format(now)}] $msg"
         logs.add(line)
         while (logs.size > 160) {
             logs.removeAt(0)
         }
         android.util.Log.i("Meow", msg)
+        appendPersistentLog(fullLine)
         notifyChanged()
     }
 

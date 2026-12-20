@@ -49,6 +49,7 @@ object StandbyManager {
         return try {
             scanner.startScan(listOf(filter), settings, buildPendingIntent(context))
             PocState.updateState("HARDWARE_STANDBY", "NONE", false)
+            SyncTileService.requestTileUpdate(context)
             PocState.log("[L1] 已注册系统硬件过滤唤醒 v2（可退后台，等 PC 唤醒）")
             true
         } catch (e: Exception) {
@@ -66,6 +67,7 @@ object StandbyManager {
         }
         if (markDeepOff) {
             PocState.updateState("DEEP_OFF", "NONE", false)
+            SyncTileService.requestTileUpdate(context)
             PocState.log("[L2] 已彻底注销 BLE 硬件唤醒监听（DEEP_OFF）")
         }
     }

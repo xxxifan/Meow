@@ -180,4 +180,8 @@ pub enum ControlMessage {
     Pong {
         ts_ms: u64,
     },
+    DiagnosticLogPull,
+    DiagnosticLogData {
+        lines: Vec<String>,
+    },
 }

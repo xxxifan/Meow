@@ -127,10 +127,15 @@ pub async fn start_tcp_server(
                     let in_tx = inbound_tx.clone();
 
                     tokio::spawn(async move {
+                        let shared_err = Arc::clone(&shared_c);
+                        let peer_err = peer_str.clone();
                         if let Err(e) =
                             handle_tcp_client(stream, peer_str, shared_c, tcp_c, in_tx).await
                         {
-                            eprintln!("[TCP] 连接结束: {}", e);
+                            shared_err
+                                .lock()
+                                .unwrap()
+                                .push_log(format!("[TCP] 连接结束 ({}): {:#}", peer_err, e));
                         }
                     });
                 }
@@ -252,7 +257,7 @@ async fn handle_tcp_client(
 
     // 独立加密写任务（写失败立刻通知读循环退出，杜绝半开僵尸连接假在线）
     let sess_w = Arc::clone(&session_arc);
-    let (write_dead_tx, mut write_dead_rx) = tokio::sync::oneshot::channel::<()>();
+    let (write_dead_tx, mut write_dead_rx) = tokio::sync::oneshot::channel::<String>();
     let write_task = tokio::spawn(async move {
         while let Some(pkt) = out_rx.recv().await {
             let (kind, plain) = match pkt {
@@ -274,8 +279,8 @@ async fn handle_tcp_client(
                 s.encrypt(&plain)
             };
             if let Ok((seq, ct)) = enc {
-                if write_frame(&mut writer, kind, seq, &ct).await.is_err() {
-                    let _ = write_dead_tx.send(());
+                if let Err(e) = write_frame(&mut writer, kind, seq, &ct).await {
+                    let _ = write_dead_tx.send(format!("{:#}", e));
                     break;
                 }
             }
@@ -308,17 +313,28 @@ async fn handle_tcp_client(
 
     loop {
         let frame_res = tokio::select! {
-            _ = &mut write_dead_rx => {
+            reason = &mut write_dead_rx => {
+                let detail = reason.unwrap_or_else(|_| "写任务已退出".to_string());
                 shared.lock().unwrap().push_log(format!(
-                    "[{}] 检测到写入失败，主动清理失效连接",
-                    effective_transport
+                    "[{}] 检测到写入失败，主动清理失效连接: {}",
+                    effective_transport, detail
                 ));
                 break;
             }
             res = tokio::time::timeout(std::time::Duration::from_secs(45), read_frame(&mut reader)) => {
                 match res {
                     Ok(Ok(frame)) => frame,
-                    Ok(Err(_)) => break,
+                    Ok(Err(e)) => {
+                        let kind_info = e
+                            .downcast_ref::<std::io::Error>()
+                            .map(|ioe| format!("{:?}, os={:?}", ioe.kind(), ioe.raw_os_error()))
+                            .unwrap_or_else(|| "non-io".to_string());
+                        shared.lock().unwrap().push_log(format!(
+                            "[{}] 读取对端帧结束/异常 ({}): {:#}",
+                            effective_transport, kind_info, e
+                        ));
+                        break;
+                    }
                     Err(_) => {
                         shared.lock().unwrap().push_log(format!(
                             "[{}] 45 秒未收到手机心跳，主动断开僵尸连接并刷新状态",
@@ -501,6 +517,15 @@ pub async fn send_tcp_file(
         .and_then(|n| n.to_str())
         .unwrap_or("file.bin")
         .to_string();
+    send_tcp_file_bytes(tcp_state, shared, file_name, bytes).await
+}
+
+pub async fn send_tcp_file_bytes(
+    tcp_state: &SharedTcpState,
+    shared: &SharedState,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<()> {
     let total_size = bytes.len() as u64;
     let hash = sha256_hex(&bytes);
     let seq_id = NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed);

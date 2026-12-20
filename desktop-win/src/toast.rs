@@ -2,8 +2,9 @@ use crate::app_state::UiCommand;
 use crate::tray::bring_main_window_to_front;
 use anyhow::Result;
 use eframe::egui;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::{IInspectable, Interface, GUID, HSTRING, PCWSTR, PROPVARIANT};
 use windows::Data::Xml::Dom::XmlDocument;
@@ -27,6 +28,62 @@ use windows::Win32::UI::Shell::{
 };
 
 const APP_AUMID: &str = "Meow.Desktop";
+static ACTIVE_TOASTS: OnceLock<Mutex<VecDeque<ToastNotification>>> = OnceLock::new();
+
+fn retain_active_toast(toast: ToastNotification) {
+    let store = ACTIVE_TOASTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(32)));
+    if let Ok(mut guard) = store.lock() {
+        while guard.len() >= 32 {
+            guard.pop_front();
+        }
+        guard.push_back(toast);
+    }
+}
+
+unsafe fn set_reg_sz(subkey: &str, name: Option<&str>, value: &str) {
+    let subkey_w = HSTRING::from(subkey);
+    let mut hkey = HKEY::default();
+    if RegCreateKeyExW(
+        HKEY_CURRENT_USER,
+        PCWSTR(subkey_w.as_ptr()),
+        0,
+        PCWSTR::null(),
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        None,
+        &mut hkey,
+        None,
+    )
+    .is_ok()
+    {
+        let name_h = name.map(HSTRING::from);
+        let name_ptr = name_h
+            .as_ref()
+            .map(|h| PCWSTR(h.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        let mut wide: Vec<u16> = value.encode_utf16().collect();
+        wide.push(0);
+        let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+        let _ = RegSetValueExW(hkey, name_ptr, 0, REG_SZ, Some(bytes));
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+/// 注册当前用户级 meow:// 自定义协议（无需管理员权限），确保点击系统通知卡片（含通知中心历史卡片）100% 唤起并切到 Meow 主窗口
+fn register_meow_url_protocol() {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe_path.to_string_lossy();
+    let icon_val = format!("{},0", exe_str);
+    let cmd_val = format!("\"{}\" --open \"%1\"", exe_str);
+    unsafe {
+        set_reg_sz(r"Software\Classes\meow", None, "URL:Meow Protocol");
+        set_reg_sz(r"Software\Classes\meow", Some("URL Protocol"), "");
+        set_reg_sz(r"Software\Classes\meow\DefaultIcon", None, &icon_val);
+        set_reg_sz(r"Software\Classes\meow\shell\open\command", None, &cmd_val);
+    }
+}
 
 /// 在指定路径创建/更新指向当前可执行文件的 Windows 快捷方式（含默认图标与 AUMID）
 /// 必须在独立子线程中初始化/反初始化 COM，绝不污染主 GUI 线程的 STA / OleInitialize 状态
@@ -197,6 +254,7 @@ pub fn init_toast_aumid() {
     }
 
     let _ = ensure_start_menu_shortcut();
+    register_meow_url_protocol();
 }
 
 fn xml_escape(s: &str) -> String {
@@ -254,7 +312,7 @@ pub fn show_phone_notification_toast(
 
     let scenario = if high_priority { "urgent" } else { "default" };
     let xml_str = format!(
-        r#"<toast launch="open" scenario="{}">
+        r#"<toast activationType="protocol" launch="meow://open?page=notifications" scenario="{}">
             <visual>
                 <binding template="ToastGeneric">
                     <text>{}</text>
@@ -315,5 +373,6 @@ pub fn show_phone_notification_toast(
 
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_AUMID))?;
     notifier.Show(&toast)?;
+    retain_active_toast(toast);
     Ok(())
 }

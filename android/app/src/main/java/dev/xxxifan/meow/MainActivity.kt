@@ -97,6 +97,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PocState.initLogging(applicationContext)
         setContentView(R.layout.activity_main)
 
         tvTopBadge = findViewById(R.id.tvTopBadge)
@@ -287,6 +288,10 @@ class MainActivity : AppCompatActivity() {
             refreshUi()
         }
 
+        findViewById<View>(R.id.btnAddQuickTile).setOnClickListener {
+            requestAddQuickSettingsTile()
+        }
+
         findViewById<View>(R.id.btnSendTestNotif).setOnClickListener {
             sendTestNotification()
         }
@@ -364,6 +369,37 @@ class MainActivity : AppCompatActivity() {
         }
         autoConnectRunnable = task
         mainHandler.postDelayed(task, 1000L)
+    }
+
+    private fun requestAddQuickSettingsTile() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val sbm = getSystemService(android.app.StatusBarManager::class.java)
+            if (sbm != null) {
+                sbm.requestAddTileService(
+                    android.content.ComponentName(this, SyncTileService::class.java),
+                    "Meow",
+                    android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_stat_meow),
+                    mainExecutor
+                ) { resultCode ->
+                    val msg = when (resultCode) {
+                        android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                            "已将 Meow 快捷磁贴添加到下拉控制面板"
+                        android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                            "Meow 快捷磁贴已在下拉控制面板中"
+                        android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED ->
+                            "已取消添加快捷磁贴"
+                        else -> "请在系统下拉控制面板编辑中添加「Meow」磁贴"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+                return
+            }
+        }
+        Toast.makeText(
+            this,
+            "请在系统下拉快捷面板点击编辑，将「Meow」磁贴拖入面板即可使用",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun hasBluetoothPerms(): Boolean {
