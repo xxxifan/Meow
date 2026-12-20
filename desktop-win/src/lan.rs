@@ -215,6 +215,9 @@ async fn handle_tcp_client(
         g.peer_name = Some(device_name.clone());
         g.peer_addr = Some(peer_str.clone());
         g.e2ee_established = true;
+        g.unexpected_disconnect = false;
+        g.disconnect_reason = None;
+        g.local_pause_in_progress = false;
         g.phone_state = format!("L0 活跃 ({})", effective_transport);
         g.push_log(format!(
             "[{}] 已与 {} ({}) 完成 P-256 ECDH + AES-256-GCM 双向加密握手！",
@@ -310,11 +313,14 @@ async fn handle_tcp_client(
     // 读与解密循环（45s 无任何数据/心跳即判定假死，或写任务报错立刻退出，彻底消灭假在线）
     let mut incoming_files: HashMap<String, IncomingFile> = HashMap::new();
     let download_dir = shared.lock().unwrap().download_dir.clone();
+    let mut peer_said_goodbye = false;
+    let mut disconnect_cause: Option<String> = None;
 
     loop {
         let frame_res = tokio::select! {
             reason = &mut write_dead_rx => {
                 let detail = reason.unwrap_or_else(|_| "写任务已退出".to_string());
+                disconnect_cause = Some("写入通道意外中断，连接已断开".to_string());
                 shared.lock().unwrap().push_log(format!(
                     "[{}] 检测到写入失败，主动清理失效连接: {}",
                     effective_transport, detail
@@ -325,6 +331,23 @@ async fn handle_tcp_client(
                 match res {
                     Ok(Ok(frame)) => frame,
                     Ok(Err(e)) => {
+                        let is_peer_reset = e
+                            .downcast_ref::<std::io::Error>()
+                            .map(|ioe| {
+                                matches!(
+                                    ioe.kind(),
+                                    std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::ConnectionAborted
+                                        | std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::UnexpectedEof
+                                ) || ioe.raw_os_error() == Some(10054)
+                            })
+                            .unwrap_or(false);
+                        disconnect_cause = Some(if is_peer_reset {
+                            "连接被对端中断（若手机刚切回桌面，请将手机 Meow 电池设为「不受限制」）".to_string()
+                        } else {
+                            "网络读取中断，请检查局域网或手机后台权限".to_string()
+                        });
                         let kind_info = e
                             .downcast_ref::<std::io::Error>()
                             .map(|ioe| format!("{:?}, os={:?}", ioe.kind(), ioe.raw_os_error()))
@@ -336,6 +359,7 @@ async fn handle_tcp_client(
                         break;
                     }
                     Err(_) => {
+                        disconnect_cause = Some("心跳超时（45秒无响应，手机可能被系统后台冻结或网络断开）".to_string());
                         shared.lock().unwrap().push_log(format!(
                             "[{}] 45 秒未收到手机心跳，主动断开僵尸连接并刷新状态",
                             effective_transport
@@ -351,6 +375,7 @@ async fn handle_tcp_client(
             match s.decrypt(seq, &ct) {
                 Ok(p) => p,
                 Err(e) => {
+                    disconnect_cause = Some("加密帧校验失败，连接已断开".to_string());
                     shared
                         .lock()
                         .unwrap()
@@ -409,6 +434,7 @@ async fn handle_tcp_client(
                 );
                 let _ = inbound_tx.send((effective_transport.clone(), msg));
                 if is_peer_goodbye {
+                    peer_said_goodbye = true;
                     shared.lock().unwrap().push_log(format!(
                         "[{}] 收到手机主动断开通知，立即关闭当前连接",
                         effective_transport
@@ -478,18 +504,33 @@ async fn handle_tcp_client(
         ts.peer_name = None;
         ts.peer_addr = None;
         let mut g = shared.lock().unwrap();
+        let was_local_pause = g.local_pause_in_progress;
+        g.local_pause_in_progress = false;
         if g.active_transport == effective_transport {
             g.active_transport = "NONE".to_string();
             g.e2ee_established = false;
-            g.phone_state = if g.wake_beacon_active {
-                "等待连接 / L1 待命".to_string()
+            if !peer_said_goodbye && !was_local_pause && !g.pending_deep_off {
+                g.unexpected_disconnect = true;
+                g.disconnect_reason = disconnect_cause.or_else(|| {
+                    Some("连接意外断开，请检查手机后台运行权限或网络".to_string())
+                });
+                g.phone_state = "连接已意外断开".to_string();
             } else {
-                "已休眠 (L1/L2)".to_string()
-            };
+                g.unexpected_disconnect = false;
+                g.disconnect_reason = None;
+                g.phone_state = if g.wake_beacon_active {
+                    "等待连接 / L1 待命".to_string()
+                } else {
+                    "已休眠 (L1/L2)".to_string()
+                };
+            }
         }
+        let unexpected = g.unexpected_disconnect;
         g.push_log(format!(
-            "[{}] 手机 {} 已断开连接",
-            effective_transport, device_name
+            "[{}] 手机 {} 已断开连接{}",
+            effective_transport,
+            device_name,
+            if unexpected { "（意外中断）" } else { "" }
         ));
     }
 

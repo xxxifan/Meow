@@ -1,13 +1,16 @@
 package dev.xxxifan.meow
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -36,6 +39,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cardPermissions: MaterialCardView
     private lateinit var btnGrantBt: MaterialButton
     private lateinit var btnGrantNotif: MaterialButton
+    private lateinit var cardBackgroundGuard: MaterialCardView
+    private lateinit var tvBgGuardTitle: TextView
+    private lateinit var tvBgGuardHint: TextView
+    private lateinit var btnFixBattery: MaterialButton
+    private lateinit var btnOpenAppInfo: MaterialButton
 
     private lateinit var viewStatusDot: View
     private lateinit var tvHeroTitle: TextView
@@ -55,6 +63,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var etPcIp: EditText
     private lateinit var switchIgnoreSystemNotifs: MaterialSwitch
+    private lateinit var tvBatteryStatus: TextView
+    private lateinit var btnSettingsBattery: MaterialButton
 
     private var suppressSwitchEvent = false
     private var suppressClipSwitchEvent = false
@@ -108,6 +118,11 @@ class MainActivity : AppCompatActivity() {
         cardPermissions = findViewById(R.id.cardPermissions)
         btnGrantBt = findViewById(R.id.btnGrantBt)
         btnGrantNotif = findViewById(R.id.btnGrantNotif)
+        cardBackgroundGuard = findViewById(R.id.cardBackgroundGuard)
+        tvBgGuardTitle = findViewById(R.id.tvBgGuardTitle)
+        tvBgGuardHint = findViewById(R.id.tvBgGuardHint)
+        btnFixBattery = findViewById(R.id.btnFixBattery)
+        btnOpenAppInfo = findViewById(R.id.btnOpenAppInfo)
 
         viewStatusDot = findViewById(R.id.viewStatusDot)
         tvHeroTitle = findViewById(R.id.tvHeroTitle)
@@ -126,6 +141,8 @@ class MainActivity : AppCompatActivity() {
         etChatInput = findViewById(R.id.etChatInput)
         etPcIp = findViewById(R.id.etPcIp)
         switchIgnoreSystemNotifs = findViewById(R.id.switchIgnoreSystemNotifs)
+        tvBatteryStatus = findViewById(R.id.tvBatteryStatus)
+        btnSettingsBattery = findViewById(R.id.btnSettingsBattery)
 
         etPcIp.setText(prefs.getString("pc_ip", ""))
         PocState.ignoreSystemNotifications = prefs.getBoolean("ignore_sys_notifs", false)
@@ -146,6 +163,31 @@ class MainActivity : AppCompatActivity() {
         btnGrantBt.setOnClickListener { requestBleAndNotifPerms() }
         btnGrantNotif.setOnClickListener {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+        btnFixBattery.setOnClickListener {
+            if (isBackgroundRestricted()) {
+                openAppDetailsSettings()
+                Toast.makeText(this, "请点击「电池」并设为「不受限制」", Toast.LENGTH_LONG).show()
+            } else {
+                requestIgnoreBatteryOptimizationDialog()
+            }
+        }
+        btnOpenAppInfo.setOnClickListener {
+            if (isBackgroundRestricted()) {
+                openBatteryOptimizationSettings()
+            } else {
+                openAppDetailsSettings()
+            }
+        }
+        btnSettingsBattery.setOnClickListener {
+            if (!isBackgroundRestricted() && !isIgnoringBatteryOptimizations()) {
+                requestIgnoreBatteryOptimizationDialog()
+            } else {
+                openAppDetailsSettings()
+                if (isBackgroundRestricted()) {
+                    Toast.makeText(this, "请点击「电池」并设为「不受限制」", Toast.LENGTH_LONG).show()
+                }
+            }
         }
 
         // Hero 主操作按钮（连接 / 暂停）
@@ -319,6 +361,19 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isForegroundResumed = true
+        val state = PocState.lifecycleState
+        if ((state.startsWith("ACTIVE") || state == "WAKING" || state == "RECONNECTING") &&
+            !SyncSessionService.isForegroundPromoted()
+        ) {
+            runCatching {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, SyncSessionService::class.java).apply {
+                        action = SyncSessionService.ACTION_ENSURE_FOREGROUND
+                    }
+                )
+            }
+        }
         refreshUi()
         scheduleAutoConnectOnResume()
     }
@@ -416,6 +471,87 @@ class MainActivity : AppCompatActivity() {
         return enabled.contains(packageName)
     }
 
+    private fun isBackgroundRestricted(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        return am.isBackgroundRestricted
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestIgnoreBatteryOptimizationDialog() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            val ok = runCatching { startActivity(intent); true }.getOrDefault(false)
+            if (ok) return
+        }
+        openAppDetailsSettings()
+    }
+
+    private fun openAppDetailsSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            openBatteryOptimizationSettings()
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val ok = runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                true
+            }.getOrDefault(false)
+            if (ok) return
+        }
+        Toast.makeText(this, "请在系统设置 → 应用 → Meow → 电池 中设为「不受限制」", Toast.LENGTH_LONG).show()
+    }
+
+    private fun refreshBackgroundGuardUi() {
+        val bgRestricted = isBackgroundRestricted()
+        val ignoringOpt = isIgnoringBatteryOptimizations()
+        when {
+            bgRestricted -> {
+                cardBackgroundGuard.visibility = View.VISIBLE
+                cardBackgroundGuard.setCardBackgroundColor(Color.parseColor("#FEE2E2"))
+                cardBackgroundGuard.strokeColor = Color.parseColor("#EF4444")
+                tvBgGuardTitle.setTextColor(Color.parseColor("#991B1B"))
+                tvBgGuardHint.setTextColor(Color.parseColor("#991B1B"))
+                tvBgGuardTitle.text = "后台运行已被系统限制（切桌面数秒即断连）"
+                tvBgGuardHint.text = "检测到系统已开启「后台受限」，退回桌面后系统会立即冻结连接且拦截蓝牙唤醒。请进入应用信息 → 电池 → 设为「不受限制」。"
+                btnFixBattery.text = "前往应用信息设置"
+                btnOpenAppInfo.text = "电池优化列表"
+                tvBatteryStatus.text = "当前状态：后台受限（高风险，返回桌面数秒后会被系统冻结）。请进入应用信息 → 电池 → 设为「不受限制」。"
+                btnSettingsBattery.text = "立即解除后台限制"
+            }
+            !ignoringOpt -> {
+                cardBackgroundGuard.visibility = View.VISIBLE
+                cardBackgroundGuard.setCardBackgroundColor(Color.parseColor("#FEF3C7"))
+                cardBackgroundGuard.strokeColor = Color.parseColor("#F59E0B")
+                tvBgGuardTitle.setTextColor(Color.parseColor("#92400E"))
+                tvBgGuardHint.setTextColor(Color.parseColor("#92400E"))
+                tvBgGuardTitle.text = "建议将 Meow 设为电池「不受限制」"
+                tvBgGuardHint.text = "当前尚未加入电池优化白名单，长时间息屏或后台驻留时连接与自动唤醒可能不稳定。"
+                btnFixBattery.text = "一键申请不受限制"
+                btnOpenAppInfo.text = "应用电池设置"
+                tvBatteryStatus.text = "当前状态：尚未加入电池优化白名单（息屏或后台保活可能不稳定）。"
+                btnSettingsBattery.text = "一键申请电池不受限制"
+            }
+            else -> {
+                cardBackgroundGuard.visibility = View.GONE
+                tvBatteryStatus.text = "当前状态：已放行后台运行与电池优化，后台连接受系统保护。"
+                btnSettingsBattery.text = "查看应用电池设置"
+            }
+        }
+    }
+
     private fun sendTestNotification() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -508,6 +644,7 @@ class MainActivity : AppCompatActivity() {
         cardPermissions.visibility = if (btOk && notifOk) View.GONE else View.VISIBLE
         btnGrantBt.visibility = if (btOk) View.GONE else View.VISIBLE
         btnGrantNotif.visibility = if (notifOk) View.GONE else View.VISIBLE
+        refreshBackgroundGuardUi()
 
         // 2. Hero 状态卡片
         val isActive = PocState.lifecycleState.startsWith("ACTIVE")

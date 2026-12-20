@@ -1,5 +1,6 @@
 package dev.xxxifan.meow
 
+import android.app.ActivityManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanResult
 import android.content.BroadcastReceiver
@@ -53,12 +54,15 @@ class WakeBroadcastReceiver : BroadcastReceiver() {
                 ContextCompat.startForegroundService(context, svcIntent)
                 true
             } catch (e: Exception) {
-                PocState.log("[Wake v2] 后台前台服务启动受限 (${e.javaClass.simpleName})，尝试普通服务降级...")
+                val bgRestricted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isBackgroundRestricted == true
+                val hint = if (bgRestricted) "（系统已设为「后台受限」，请在应用电池设置中改为「不受限制」）" else ""
+                PocState.log("[Wake v2] 后台前台服务启动受限 (${e.javaClass.simpleName})$hint，尝试普通服务降级...")
                 try {
                     context.startService(svcIntent)
                     true
                 } catch (e2: Exception) {
-                    PocState.log("[Wake v2] 系统禁止后台拉起服务 (${e2.javaClass.simpleName})，保留 L1 待命不崩溃")
+                    PocState.log("[Wake v2] 系统禁止后台拉起服务 (${e2.javaClass.simpleName})$hint，保留 L1 待命不崩溃")
                     SyncSessionService.releaseShortWakeLock()
                     StandbyManager.enableHardwareStandby(context)
                     false

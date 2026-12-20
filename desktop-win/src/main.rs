@@ -463,6 +463,9 @@ fn spawn_backend_engine(
                             g.e2ee_established = false;
                             g.wifi_direct = None;
                             g.pending_deep_off = false;
+                            g.unexpected_disconnect = false;
+                            g.disconnect_reason = None;
+                            g.local_pause_in_progress = false;
                             g.phone_state = if state == "DEEP_OFF" {
                                 "手机已关闭待机".to_string()
                             } else {
@@ -555,7 +558,13 @@ fn spawn_backend_engine(
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 UiCommand::StartWake => {
-                    shared_cmd.lock().unwrap().pending_deep_off = false;
+                    {
+                        let mut g = shared_cmd.lock().unwrap();
+                        g.pending_deep_off = false;
+                        g.unexpected_disconnect = false;
+                        g.disconnect_reason = None;
+                        g.local_pause_in_progress = false;
+                    }
                     if let Ok(mut b) = ble_cmd.lock() {
                         if let Some(ble) = b.as_mut() {
                             if let Err(e) = ble.start_wake_beacon() {
@@ -568,7 +577,13 @@ fn spawn_backend_engine(
                     }
                 }
                 UiCommand::SleepPhone => {
-                    shared_cmd.lock().unwrap().pending_deep_off = false;
+                    {
+                        let mut g = shared_cmd.lock().unwrap();
+                        g.pending_deep_off = false;
+                        g.unexpected_disconnect = false;
+                        g.disconnect_reason = None;
+                        g.local_pause_in_progress = g.active_transport != "NONE";
+                    }
                     if let Ok(mut b) = ble_cmd.lock() {
                         if let Some(ble) = b.as_mut() {
                             ble.stop_wake_beacon();
@@ -591,7 +606,13 @@ fn spawn_backend_engine(
                     let currently_connected =
                         shared_cmd.lock().unwrap().active_transport != "NONE";
                     if currently_connected {
-                        shared_cmd.lock().unwrap().pending_deep_off = false;
+                        {
+                            let mut g = shared_cmd.lock().unwrap();
+                            g.pending_deep_off = false;
+                            g.unexpected_disconnect = false;
+                            g.disconnect_reason = None;
+                            g.local_pause_in_progress = true;
+                        }
                         if let Ok(mut b) = ble_cmd.lock() {
                             if let Some(ble) = b.as_mut() {
                                 ble.stop_wake_beacon();
@@ -609,10 +630,16 @@ fn spawn_backend_engine(
                         .await;
                     } else {
                         // 手机当前处于 L1 待命未连接：短时开启唤醒广播，连上瞬间自动下发 L2 彻底关闭！
-                        shared_cmd.lock().unwrap().pending_deep_off = true;
-                        shared_cmd.lock().unwrap().push_log(
-                            "[按需后台] 手机当前处于待命，正在短暂唤醒以执行 L2 彻底关闭...",
-                        );
+                        {
+                            let mut g = shared_cmd.lock().unwrap();
+                            g.pending_deep_off = true;
+                            g.unexpected_disconnect = false;
+                            g.disconnect_reason = None;
+                            g.local_pause_in_progress = false;
+                            g.push_log(
+                                "[按需后台] 手机当前处于待命，正在短暂唤醒以执行 L2 彻底关闭...",
+                            );
+                        }
                         if let Ok(mut b) = ble_cmd.lock() {
                             if let Some(ble) = b.as_mut() {
                                 let _ = ble.start_wake_beacon();
@@ -878,6 +905,8 @@ fn main() -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
         .enable_all()
         .build()?;
 

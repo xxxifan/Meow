@@ -1,6 +1,7 @@
 package dev.xxxifan.meow
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -37,6 +38,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.PowerManager
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -60,6 +62,7 @@ class SyncSessionService : Service() {
         const val ACTION_START_FROM_WAKE = "dev.xxxifan.meow.START_FROM_WAKE_V2"
         const val ACTION_CONNECT_LAN_MANUAL = "dev.xxxifan.meow.CONNECT_LAN_MANUAL_V2"
         const val ACTION_CONNECT_BLE_WFD = "dev.xxxifan.meow.CONNECT_BLE_WFD_V2"
+        const val ACTION_ENSURE_FOREGROUND = "dev.xxxifan.meow.ENSURE_FOREGROUND_V2"
         const val ACTION_STOP_TO_STANDBY = "dev.xxxifan.meow.STOP_TO_STANDBY_V2"
         const val ACTION_STOP_TO_DEEP_OFF = "dev.xxxifan.meow.STOP_TO_DEEP_OFF_V2"
         const val ACTION_PUSH_CLIPBOARD = "dev.xxxifan.meow.PUSH_CLIPBOARD_V2"
@@ -109,6 +112,8 @@ class SyncSessionService : Service() {
         fun sendOutbound(json: JSONObject) {
             activeInstance?.enqueueOutboundControl(json)
         }
+
+        fun isForegroundPromoted(): Boolean = activeInstance?.foregroundPromoted == true
     }
 
     private data class IncomingFile(
@@ -155,6 +160,7 @@ class SyncSessionService : Service() {
     private var clipLeaseExpireRunnable: Runnable? = null
     private var heartbeatRunnable: Runnable? = null
     private var lastRenderedNotifState: String? = null
+    @Volatile private var foregroundPromoted = false
 
     private val stateSyncListener: () -> Unit = {
         mainHandler.post {
@@ -255,10 +261,28 @@ class SyncSessionService : Service() {
                 }
                 return START_NOT_STICKY
             }
+            ACTION_ENSURE_FOREGROUND -> {
+                val state = PocState.lifecycleState
+                val isActiveOrBusy = state.startsWith("ACTIVE") ||
+                    state == "WAKING" ||
+                    state == "RECONNECTING"
+                if (isActiveOrBusy && !foregroundPromoted && !isTearingDown.get()) {
+                    val pair = computeNotificationTitleAndText()
+                    if (pair != null) {
+                        safeStartForeground(pair.first, pair.second)
+                        if (foregroundPromoted) {
+                            PocState.log("[系统] 回到前台后已补升为正式前台服务 (FGS)")
+                        }
+                    }
+                    SyncTileService.requestTileUpdate(applicationContext)
+                }
+                return START_NOT_STICKY
+            }
             ACTION_CONNECT_LAN_MANUAL -> {
                 isTearingDown.set(false)
                 cancelPendingTimers()
                 stopActiveGattScan()
+                logBackgroundRestrictionIfNeeded("LAN")
                 PocState.updateState("WAKING", "NONE", false)
                 safeStartForeground("Meow · 正在连接", "正在建立端到端加密局域网直连...")
                 val ip = intent.getStringExtra(EXTRA_LAN_IP)?.trim().orEmpty()
@@ -273,6 +297,7 @@ class SyncSessionService : Service() {
             ACTION_CONNECT_BLE_WFD -> {
                 isTearingDown.set(false)
                 cancelPendingTimers()
+                logBackgroundRestrictionIfNeeded("BLE")
                 PocState.updateState("WAKING", "NONE", false)
                 safeStartForeground("Meow · 正在连接", "正在通过低功耗蓝牙寻找电脑...")
                 discoverConnectableGattAndHandshake(autoRequestWifiDirect = true)
@@ -282,6 +307,7 @@ class SyncSessionService : Service() {
                 isTearingDown.set(false)
                 cancelPendingTimers()
                 stopActiveGattScan()
+                logBackgroundRestrictionIfNeeded("Wake")
                 PocState.updateState("WAKING", "NONE", false)
                 safeStartForeground("Meow · 正在连接", "蓝牙硬件唤醒成功，正在建立加密连接...")
                 val lanIp = intent.getStringExtra(EXTRA_LAN_IP)
@@ -318,13 +344,36 @@ class SyncSessionService : Service() {
         return PendingIntent.getActivity(this, 1001, openIntent, piFlags)
     }
 
-    private fun buildSessionNotification(title: String, text: String): Notification {
+    private fun isBackgroundRestricted(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        return am.isBackgroundRestricted
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun logBackgroundRestrictionIfNeeded(tag: String) {
+        when {
+            isBackgroundRestricted() -> PocState.log(
+                "[$tag] 警告：系统已将 Meow 设为「后台受限」(RUN_ANY_IN_BACKGROUND=ignore)，返回桌面数秒后可能被冻结断连，请在应用电池设置中改为「不受限制」"
+            )
+            !isIgnoringBatteryOptimizations() -> PocState.log(
+                "[$tag] 提示：Meow 尚未加入电池优化白名单，息屏或长时间后台连接可能受系统省电策略影响"
+            )
+        }
+    }
+
+    private fun buildSessionNotification(title: String, text: String, ongoing: Boolean = true): Notification {
         return NotificationCompat.Builder(this, CHANNEL_SESSION)
             .setSmallIcon(R.drawable.ic_stat_meow)
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(buildOpenAppPendingIntent())
-            .setOngoing(true)
+            .setOngoing(ongoing)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .build()
@@ -367,17 +416,25 @@ class SyncSessionService : Service() {
             cancelSessionNotification()
             return
         }
-        val stateKey = "${PocState.lifecycleState}|${pair.first}|${pair.second}"
+        val (renderTitle, renderText, ongoing) = if (foregroundPromoted) {
+            Triple(pair.first, pair.second, true)
+        } else {
+            Triple(
+                "Meow · 后台保活受限",
+                "前台服务未获系统放行，点此打开 Meow 恢复保护（切回桌面可能断开）",
+                false
+            )
+        }
+        val stateKey = "${PocState.lifecycleState}|$renderTitle|$renderText|fgs=$foregroundPromoted"
         if (stateKey == lastRenderedNotifState) return
         lastRenderedNotifState = stateKey
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID_FOREGROUND, buildSessionNotification(pair.first, pair.second))
+        nm.notify(NOTIF_ID_FOREGROUND, buildSessionNotification(renderTitle, renderText, ongoing))
     }
 
     private fun safeStartForeground(title: String, text: String) {
         if (!isServiceAlive.get() || isTearingDown.get()) return
-        val notif = buildSessionNotification(title, text)
-        lastRenderedNotifState = "${PocState.lifecycleState}|$title|$text"
+        val notif = buildSessionNotification(title, text, ongoing = true)
         try {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
@@ -385,8 +442,13 @@ class SyncSessionService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIF_ID_FOREGROUND, notif, fgsType)
+            foregroundPromoted = true
+            lastRenderedNotifState = "${PocState.lifecycleState}|$title|$text|fgs=true"
         } catch (e: Exception) {
-            PocState.log("[系统] 后台提升前台通知受限(${e.javaClass.simpleName})，继续以 WakeLock 保活建连")
+            foregroundPromoted = false
+            lastRenderedNotifState = null
+            cancelSessionNotification()
+            PocState.log("[系统] 后台提升前台通知受限(${e.javaClass.simpleName})，无法挂起前台保活通知，继续以 WakeLock 保活建连")
         }
     }
 
@@ -395,14 +457,18 @@ class SyncSessionService : Service() {
             cancelSessionNotification()
             return
         }
+        if (!foregroundPromoted) {
+            syncNotificationAndTile()
+            return
+        }
         val pair = computeNotificationTitleAndText() ?: run {
             cancelSessionNotification()
             return
         }
-        val stateKey = "${PocState.lifecycleState}|${pair.first}|$text"
+        val stateKey = "${PocState.lifecycleState}|${pair.first}|$text|fgs=true"
         lastRenderedNotifState = stateKey
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID_FOREGROUND, buildSessionNotification(pair.first, text))
+        nm.notify(NOTIF_ID_FOREGROUND, buildSessionNotification(pair.first, text, ongoing = true))
     }
 
     // ==================== 1. 加密 TCP 通道（LAN & Wi-Fi Direct 共用） ====================
@@ -1600,6 +1666,7 @@ class SyncSessionService : Service() {
                 StandbyManager.enableHardwareStandby(this)
             }
 
+            foregroundPromoted = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             cancelSessionNotification()
             SyncTileService.requestTileUpdate(applicationContext)
@@ -1616,6 +1683,7 @@ class SyncSessionService : Service() {
 
     override fun onDestroy() {
         isServiceAlive.set(false)
+        foregroundPromoted = false
         PocState.removeListener(stateSyncListener)
         activeInstance = null
         stopActiveGattScan()

@@ -421,6 +421,9 @@ fn handle_ble_fragment(
                         }
                         g.peer_name = Some(device_name.clone());
                         g.e2ee_established = true;
+                        g.unexpected_disconnect = false;
+                        g.disconnect_reason = None;
+                        g.local_pause_in_progress = false;
                         g.phone_state = format!("L0 活跃 ({})", g.active_transport);
                         g.push_log(format!(
                             "[BLE] 与 {} 完成 P-256 ECDH + AES-256-GCM 加密握手！",

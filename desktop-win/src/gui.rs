@@ -309,9 +309,11 @@ impl MeowApp {
 
 fn install_chinese_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    // 优先加载单字重、体量更轻的中文 TTF，避免整包常驻 18.8 MB 的 msyh.ttc 多字重集合
     let candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\msyhl.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\simsun.ttc",
     ];
     for path in candidates {
@@ -468,7 +470,6 @@ impl eframe::App for MeowApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         crate::tray::capture_main_window_hwnd();
-        ctx.request_repaint_after(std::time::Duration::from_millis(160));
 
         // 拦截关闭窗口：若开启了最小化到托盘且不是从托盘选“退出”，则用 Win32 原生隐藏到托盘（确保点托盘 100% 拉回）
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -480,6 +481,11 @@ impl eframe::App for MeowApp {
                 crate::tray::hide_main_window_to_tray(ctx);
                 return;
             }
+        }
+
+        // 隐藏到系统托盘期间直接短路，不构建界面也不注册定时重绘，让 eframe/winit 停在 ControlFlow::Wait 零占用休眠
+        if crate::tray::is_hidden_to_tray() && !self.allow_real_exit.load(Ordering::SeqCst) {
+            return;
         }
 
         // 轮询后台文件选择对话框结果（绝不阻塞主 GUI / winit 事件循环）
@@ -582,12 +588,13 @@ impl eframe::App for MeowApp {
         self.notif_enabled = synced_notif_on;
         self.clipboard_mode = synced_clip_mode;
 
-        let (cur_unread, cur_transport, cur_peer_name) = {
+        let (cur_unread, cur_transport, cur_peer_name, cur_unexpected_disconnect) = {
             let g = self.shared.lock().unwrap();
             (
                 g.unread_notification_count(),
                 g.active_transport.clone(),
                 g.peer_name.clone(),
+                g.unexpected_disconnect,
             )
         };
         // 连接状态切换瞬间立刻刷新顶部提示胶囊，不再滞留“正在唤醒/连接中...”
@@ -610,7 +617,11 @@ impl eframe::App for MeowApp {
                     .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
                     .unwrap_or(false);
                 if !recent_local_pause {
-                    self.show_toast("连接已断开");
+                    if cur_unexpected_disconnect {
+                        self.show_toast("连接已意外断开");
+                    } else {
+                        self.show_toast("连接已断开");
+                    }
                 }
             }
         }
@@ -693,7 +704,7 @@ impl eframe::App for MeowApp {
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
             )
             .show(ctx, |ui| {
-                let (transport, wake_active, e2ee, peer_name, pending_deep_off) = {
+                let (transport, wake_active, e2ee, peer_name, pending_deep_off, unexpected_disconnect) = {
                     let g = self.shared.lock().unwrap();
                     (
                         g.active_transport.clone(),
@@ -701,6 +712,7 @@ impl eframe::App for MeowApp {
                         g.e2ee_established,
                         g.peer_name.clone(),
                         g.pending_deep_off,
+                        g.unexpected_disconnect,
                     )
                 };
 
@@ -771,6 +783,12 @@ impl eframe::App for MeowApp {
                             p.accent_soft,
                             p.accent,
                             "正在等待手机上线",
+                        ),
+                        _ if unexpected_disconnect => (
+                            p.danger,
+                            egui::Color32::from_rgba_unmultiplied(239, 68, 68, 30),
+                            p.danger,
+                            "连接已意外断开",
                         ),
                         _ => (p.text_muted, p.bg_card, p.text_muted, "已暂停连接"),
                     };
@@ -877,6 +895,11 @@ impl eframe::App for MeowApp {
         if self.show_clipboard_history {
             self.render_clipboard_history_modal(ctx, &p);
         }
+
+        // 仅在主窗口可见时调度 160ms 状态刷新；若本帧刚触发“隐藏到托盘”，不再注册定时重绘
+        if !crate::tray::is_hidden_to_tray() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(160));
+        }
     }
 }
 
@@ -885,6 +908,8 @@ impl MeowApp {
         let (
             connected,
             wake_active,
+            unexpected_disconnect,
+            disconnect_reason,
             peer_name,
             unread_notif_count,
             chat_count,
@@ -895,6 +920,8 @@ impl MeowApp {
             (
                 g.active_transport != "NONE",
                 g.wake_beacon_active,
+                g.unexpected_disconnect,
+                g.disconnect_reason.clone(),
                 g.peer_name.clone(),
                 g.unread_notification_count(),
                 g.chats.len(),
@@ -912,6 +939,8 @@ impl MeowApp {
                     p.success
                 } else if wake_active {
                     p.accent
+                } else if unexpected_disconnect {
+                    p.danger
                 } else {
                     p.text_muted
                 };
@@ -924,14 +953,21 @@ impl MeowApp {
                 );
             });
             ui.add_space(2.0);
-            let sub = if connected {
-                "实时同步中 · 退出或暂停即自动省电"
+            let (sub, sub_color) = if connected {
+                ("实时同步中 · 退出或暂停即自动省电", p.text_muted)
             } else if wake_active {
-                "正在自动唤醒附近手机..."
+                ("正在自动唤醒附近手机...", p.text_muted)
+            } else if unexpected_disconnect {
+                (
+                    disconnect_reason
+                        .as_deref()
+                        .unwrap_or("连接已意外断开，请检查手机电池是否设为「不受限制」"),
+                    p.danger,
+                )
             } else {
-                "连接已暂停，手机处于零驻留待机"
+                ("连接已暂停，手机处于零驻留待机", p.text_muted)
             };
-            ui.label(egui::RichText::new(sub).size(11.0).color(p.text_muted));
+            ui.label(egui::RichText::new(sub).size(11.0).color(sub_color));
             ui.add_space(10.0);
 
             if connected || wake_active {
@@ -953,8 +989,13 @@ impl MeowApp {
                     self.show_toast("已暂停连接，手机已退回省电待机");
                 }
             } else {
+                let btn_label = if unexpected_disconnect {
+                    "重新连接手机"
+                } else {
+                    "连接手机"
+                };
                 let conn_btn = egui::Button::new(
-                    egui::RichText::new("连接手机")
+                    egui::RichText::new(btn_label)
                         .color(egui::Color32::WHITE)
                         .strong(),
                 )
@@ -1841,7 +1882,9 @@ impl MeowApp {
                                     .spawn(move || {
                                         let picked = rfd::FileDialog::new().pick_file();
                                         let _ = tx.send(picked);
-                                        ctx_clone.request_repaint();
+                                        if !crate::tray::is_hidden_to_tray() {
+                                            ctx_clone.request_repaint();
+                                        }
                                     });
                             }
 
